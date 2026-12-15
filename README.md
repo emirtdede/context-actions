@@ -7,7 +7,7 @@ high-contrast mode or when DWM rejects the backdrop.
 
 Copy is available for readable selections. Cut and Delete appear when Windows
 UI Automation reports that the text is editable. Paste also requires Unicode
-text on the clipboard. An empty editable field offers Paste when the clipboard contains text. Press Ctrl+Alt+Space to show actions at the current caret. Click Copy once to see the brief Copied state. The toolbar
+text on the clipboard. Double-click in an empty editable field to show all four buttons. Paste is enabled when the clipboard contains text; selection-dependent buttons stay disabled until text is selected. Press Ctrl+Alt+Space to show actions at the current caret. Click Copy once to see the brief Copied state. The toolbar
 stays open while this state returns to Copy. Turkish and English follow the
 Windows user interface language. Press Ctrl+Alt+Q to quit.
 

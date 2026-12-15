@@ -29,18 +29,19 @@ impl IUIAutomationEventHandler_Impl for SelectionEvents_Impl {
         _: UIA_EVENT_ID,
     ) -> windows::core::Result<()> {
         // SAFETY: GetForegroundWindow reads the current window identity only.
-        enqueue(unsafe { GetForegroundWindow() });
+        enqueue(unsafe { GetForegroundWindow() }, false);
         Ok(())
     }
 }
 
-fn enqueue(source: HWND) {
+fn enqueue(source: HWND, allow_caret: bool) {
     if !source.is_invalid()
         && let Some(requests) = REQUESTS.get()
     {
         let _ = requests.try_send(Request::Selection {
             source: source.0 as isize,
             at: Instant::now(),
+            allow_caret,
         });
     }
 }
@@ -65,13 +66,19 @@ struct Selection {
 }
 
 enum Request {
-    Selection { source: isize, at: Instant },
+    Selection {
+        source: isize,
+        at: Instant,
+        allow_caret: bool,
+    },
     Edit(Action, Selection, Instant),
 }
 
 static REQUESTS: OnceLock<SyncSender<Request>> = OnceLock::new();
 static PENDING: Mutex<Option<Selection>> = Mutex::new(None);
 thread_local! {
+    static CLICK_START: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
+    static LAST_CLICK: std::cell::Cell<Option<Click>> = const { std::cell::Cell::new(None) };
     static ACTIVE: std::cell::RefCell<Surface> = const { std::cell::RefCell::new(Surface::new()) };
 }
 
@@ -107,7 +114,7 @@ fn main() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
-        let (send, receive) = sync_channel(1);
+        let (send, receive) = sync_channel(4);
         let _ = REQUESTS.set(send);
         let target = popup.0 as isize;
         std::thread::Builder::new()
@@ -142,15 +149,7 @@ fn main() -> windows::core::Result<()> {
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             u32::from(VK_SPACE.0),
         );
-        let focus_hook = SetWinEventHook(
-            EVENT_OBJECT_FOCUS,
-            EVENT_OBJECT_FOCUS,
-            None,
-            Some(on_selection),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(instance), 0)?;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -158,9 +157,7 @@ fn main() -> windows::core::Result<()> {
         }
         let _ = UnregisterHotKey(Some(popup), HOTKEY_EXIT);
         let _ = UnregisterHotKey(Some(popup), HOTKEY_SHOW);
-        if !focus_hook.is_invalid() {
-            let _ = UnhookWinEvent(focus_hook);
-        }
+        let _ = UnhookWindowsHookEx(mouse_hook);
         let _ = UnhookWinEvent(hook);
     }
     Ok(())
@@ -182,8 +179,75 @@ extern "system" fn on_selection(
             && !foreground.is_invalid()
             && GetAncestor(hwnd, GA_ROOT) == foreground
         {
-            enqueue(foreground);
+            enqueue(foreground, false);
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    source: isize,
+    point: POINT,
+    timestamp: u32,
+}
+
+impl Click {
+    fn follows(self, first: Self, max_ms: u32, width: u32, height: u32) -> bool {
+        self.source == first.source
+            && self.timestamp.wrapping_sub(first.timestamp) <= max_ms
+            && self.point.x.abs_diff(first.point.x) <= width
+            && self.point.y.abs_diff(first.point.y) <= height
+    }
+}
+
+extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    // SAFETY: Windows supplies MSLLHOOKSTRUCT for HC_ACTION. The hook only
+    // observes real left-button releases and always forwards the message.
+    unsafe {
+        if code == HC_ACTION as i32
+            && (message.0 == WM_LBUTTONDOWN as usize || message.0 == WM_LBUTTONUP as usize)
+        {
+            let click = &*(data.0 as *const MSLLHOOKSTRUCT);
+            if click.flags & LLMHF_INJECTED == 0 && message.0 == WM_LBUTTONDOWN as usize {
+                CLICK_START.with(|start| start.set(Some(click.pt)));
+            } else if click.flags & LLMHF_INJECTED == 0
+                && CLICK_START.with(|start| {
+                    start.take().is_some_and(|point| {
+                        point.x.abs_diff(click.pt.x) <= GetSystemMetrics(SM_CXDRAG).max(0) as u32
+                            && point.y.abs_diff(click.pt.y)
+                                <= GetSystemMetrics(SM_CYDRAG).max(0) as u32
+                    })
+                })
+            {
+                let source = GetForegroundWindow();
+                let hit = WindowFromPoint(click.pt);
+                if !source.is_invalid() && GetAncestor(hit, GA_ROOT) == source {
+                    let latest = Click {
+                        source: source.0 as isize,
+                        point: click.pt,
+                        timestamp: click.time,
+                    };
+                    LAST_CLICK.with(|last| {
+                        if last.get().is_some_and(|first| {
+                            latest.follows(
+                                first,
+                                GetDoubleClickTime(),
+                                (GetSystemMetrics(SM_CXDOUBLECLK).max(0) / 2) as u32,
+                                (GetSystemMetrics(SM_CYDOUBLECLK).max(0) / 2) as u32,
+                            )
+                        }) {
+                            last.set(None);
+                            enqueue(source, true);
+                        } else {
+                            last.set(Some(latest));
+                        }
+                    });
+                } else {
+                    LAST_CLICK.with(|last| last.set(None));
+                }
+            }
+        }
+        CallNextHookEx(None, code, message, data)
     }
 }
 
@@ -212,8 +276,12 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
                 );
             }
             while let Ok(request) = receive.recv() {
-                let (source, at) = match request {
-                    Request::Selection { source, at } => (source, at),
+                let (source, at, allow_caret) = match request {
+                    Request::Selection {
+                        source,
+                        at,
+                        allow_caret,
+                    } => (source, at, allow_caret),
                     Request::Edit(action, previous, clicked) => {
                         if let Ok(current) = query(&automation, previous.source, Instant::now())
                             && current.editable
@@ -231,7 +299,9 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
                 if at.elapsed() > MAX_AGE || GetForegroundWindow().0 as isize != source {
                     continue;
                 }
-                let selection = query(&automation, source, at).ok();
+                let selection = query(&automation, source, at)
+                    .ok()
+                    .filter(|item| allow_caret || !item.text.is_empty());
                 if let Ok(mut slot) = PENDING.lock() {
                     *slot = selection;
                 }
@@ -287,7 +357,7 @@ unsafe fn query(
                 .is_ok_and(|mut value| toolbar::attribute_allows_editing(&mut value));
         let edit_target = editable.then(|| runtime_id(&element)).flatten();
         let anchor = if text.is_empty() {
-            if edit_target.is_none() || IsClipboardFormatAvailable(13).is_err() {
+            if edit_target.is_none() {
                 return Err(reject());
             }
             caret_anchor(&element, &range)?
@@ -401,7 +471,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
         match message {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_HOTKEY if wp.0 == HOTKEY_SHOW as usize => {
-                enqueue(GetForegroundWindow());
+                enqueue(GetForegroundWindow(), true);
                 LRESULT(0)
             }
             WM_HOTKEY if wp.0 == HOTKEY_EXIT as usize => {
@@ -463,5 +533,45 @@ unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
             let _ = GlobalFree(Some(block));
         }
         transferred
+    }
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+
+    #[test]
+    fn a_double_click_requires_the_same_window_time_and_location() {
+        let first = Click {
+            source: 1,
+            point: POINT { x: 100, y: 100 },
+            timestamp: 200,
+        };
+        let second = Click {
+            timestamp: 500,
+            ..first
+        };
+        assert!(second.follows(first, 500, 2, 2));
+        assert!(
+            !Click {
+                source: 2,
+                ..second
+            }
+            .follows(first, 500, 2, 2)
+        );
+        assert!(
+            !Click {
+                timestamp: 701,
+                ..second
+            }
+            .follows(first, 500, 2, 2)
+        );
+        assert!(
+            !Click {
+                point: POINT { x: 103, y: 100 },
+                ..second
+            }
+            .follows(first, 500, 2, 2)
+        );
     }
 }

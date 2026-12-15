@@ -50,6 +50,7 @@ impl Action {
 pub(super) struct Surface {
     selection: Option<Selection>,
     actions: Vec<Action>,
+    enabled: Vec<Action>,
     hover: Option<Action>,
     pressed: Option<Action>,
     copied_until: Option<Instant>,
@@ -64,6 +65,7 @@ impl Surface {
         Self {
             selection: None,
             actions: Vec::new(),
+            enabled: Vec::new(),
             hover: None,
             pressed: None,
             copied_until: None,
@@ -81,7 +83,11 @@ impl Surface {
                 item.at.elapsed() <= super::MAX_AGE
                     && GetForegroundWindow().0 as isize == item.source
             }) else {
-                self.hide(hwnd);
+                if !self.selection.as_ref().is_some_and(|item| {
+                    item.text.is_empty() && GetForegroundWindow().0 as isize == item.source
+                }) {
+                    self.hide(hwnd);
+                }
                 return;
             };
             if self.selection.as_ref().is_some_and(|old| {
@@ -107,11 +113,17 @@ impl Surface {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
             self.dpi = dpi as i32;
             self.actions.clear();
+            self.enabled.clear();
             let has_text = !selection.text.is_empty();
             let has_clipboard_text = IsClipboardFormatAvailable(13).is_ok();
-            self.actions.extend(ACTIONS.into_iter().filter(|action| {
+            self.enabled.extend(ACTIONS.into_iter().filter(|action| {
                 action_available(*action, has_text, selection.editable, has_clipboard_text)
             }));
+            if has_text {
+                self.actions.extend_from_slice(&self.enabled);
+            } else {
+                self.actions.extend(ACTIONS);
+            }
             if self.actions.is_empty() {
                 self.hide(hwnd);
                 return;
@@ -300,7 +312,13 @@ impl Surface {
                 let left = self.px(8) + index as i32 * self.px(76);
                 let right = left + self.px(76);
                 let confirmed = action == Action::Copy && self.copied_until.is_some();
-                let mut ink = text_color;
+                let mut ink = if self.enabled.contains(&action) {
+                    text_color
+                } else if self.high_contrast {
+                    COLORREF(GetSysColor(COLOR_GRAYTEXT))
+                } else {
+                    rgb(154, 155, 163)
+                };
                 if self.hover == Some(action) && !confirmed {
                     let color = if self.high_contrast {
                         ink = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
@@ -376,7 +394,10 @@ impl Surface {
         if offset < 0 || y < self.px(5) || y >= self.px(59) {
             return None;
         }
-        self.actions.get((offset / self.px(76)) as usize).copied()
+        self.actions
+            .get((offset / self.px(76)) as usize)
+            .copied()
+            .filter(|action| self.enabled.contains(action))
     }
 
     fn px(&self, dip: i32) -> i32 {
@@ -536,11 +557,15 @@ mod tests {
         let mut surface = Surface::new();
         surface.dpi = 192;
         surface.actions = vec![Action::Cut, Action::Copy, Action::Delete];
+        surface.enabled = surface.actions.clone();
         assert!(surface.hit(15, 50).is_none());
         assert!(surface.hit(45, 118).is_none());
         assert!(surface.hit(45, 50) == Some(Action::Cut));
         assert!(surface.hit(180, 50) == Some(Action::Copy));
         assert!(surface.hit(330, 50) == Some(Action::Delete));
         assert!(surface.hit(480, 50).is_none());
+        surface.enabled = vec![Action::Copy];
+        assert!(surface.hit(45, 50).is_none());
+        assert!(surface.hit(180, 50) == Some(Action::Copy));
     }
 }
