@@ -496,12 +496,16 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_PAINT => {
-                ACTIVE.with(|active| active.borrow().paint(hwnd));
+                ACTIVE.with(|active| {
+                    if let Ok(surface) = active.try_borrow() {
+                        surface.paint(hwnd);
+                    }
+                });
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
-                ACTIVE.with(|active| active.borrow_mut().theme_changed(hwnd));
+                ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),

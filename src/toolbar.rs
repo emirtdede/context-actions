@@ -1,5 +1,11 @@
 use super::{REQUESTS, Request, Selection, copy};
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
+
+#[path = "glass.rs"]
+mod glass;
 use windows::{
     Win32::{
         Foundation::*,
@@ -8,7 +14,7 @@ use windows::{
         System::{DataExchange::IsClipboardFormatAvailable, Variant::*},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::{MARGINS, WM_MOUSELEAVE},
+            Controls::WM_MOUSELEAVE,
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -56,7 +62,8 @@ pub(super) struct Surface {
     copied_until: Option<Instant>,
     deadline: Option<Instant>,
     dpi: i32,
-    glass: bool,
+    glass: RefCell<Option<glass::Glass>>,
+    attempted_glass: bool,
     high_contrast: bool,
 }
 
@@ -71,7 +78,8 @@ impl Surface {
             copied_until: None,
             deadline: None,
             dpi: 96,
-            glass: false,
+            glass: RefCell::new(None),
+            attempted_glass: false,
             high_contrast: false,
         }
     }
@@ -154,7 +162,7 @@ impl Surface {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = SetTimer(Some(hwnd), IDLE_TIMER, 100, None);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            self.redraw(hwnd);
         }
     }
 
@@ -171,7 +179,7 @@ impl Surface {
             self.hide(hwnd);
         } else if self.expire_confirmation(now) {
             // SAFETY: hwnd is the live toolbar window.
-            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            self.redraw(hwnd);
         }
     }
 
@@ -185,7 +193,7 @@ impl Surface {
                 WM_MOUSEMOVE => {
                     if self.hover != hit {
                         self.hover = hit;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        self.redraw(hwnd);
                     }
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -198,7 +206,7 @@ impl Surface {
                 WM_MOUSELEAVE => {
                     self.hover = None;
                     self.pressed = None;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    self.redraw(hwnd);
                 }
                 WM_LBUTTONDOWN => self.pressed = hit,
                 WM_LBUTTONUP => {
@@ -211,7 +219,7 @@ impl Surface {
                         if action == Action::Copy {
                             if self.copied_until.is_none() && copy(hwnd, &item.text) {
                                 self.confirm_copy(Instant::now());
-                                let _ = InvalidateRect(Some(hwnd), None, false);
+                                self.redraw(hwnd);
                             }
                         } else if let Some(requests) = REQUESTS.get()
                             && requests
@@ -227,7 +235,14 @@ impl Surface {
         }
     }
 
-    pub(super) fn theme_changed(&mut self, hwnd: HWND) {
+    pub(super) fn update_theme(&mut self, hwnd: HWND) {
+        if self.selection.is_some() {
+            self.theme_changed(hwnd);
+            self.redraw(hwnd);
+        }
+    }
+
+    fn theme_changed(&mut self, hwnd: HWND) {
         // SAFETY: DWM receives pointers to correctly sized attributes and margins.
         unsafe {
             let mut contrast = HIGHCONTRASTW {
@@ -250,19 +265,40 @@ impl Surface {
                 i32::from(!self.high_contrast),
             );
             let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
-            self.glass = !self.high_contrast
-                && set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0).is_ok()
-                && DwmExtendFrameIntoClientArea(
-                    hwnd,
-                    &MARGINS {
-                        cxLeftWidth: -1,
-                        ..Default::default()
-                    },
-                )
-                .is_ok();
-            if !self.glass {
-                let _ = set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+            let enabled = !self.high_contrast && glass::transparency_enabled();
+            if enabled && !self.attempted_glass {
+                self.attempted_glass = true;
+                *self.glass.get_mut() = glass::Glass::new(hwnd).ok();
+            } else if !enabled {
+                self.attempted_glass = false;
+                if let Some(surface) = self.glass.get_mut().take() {
+                    surface.detach(hwnd);
+                }
+            }
+        }
+    }
+
+    fn redraw(&self, hwnd: HWND) {
+        // SAFETY: The toolbar owns hwnd. Its Composition resources are bound to this thread.
+        unsafe {
+            let mut glass = self.glass.borrow_mut();
+            if let Some(surface) = glass.as_mut() {
+                let mut bounds = RECT::default();
+                if GetClientRect(hwnd, &mut bounds).is_ok()
+                    && surface
+                        .draw(
+                            self,
+                            bounds.right,
+                            bounds.bottom,
+                            GetUserDefaultUILanguage() & 0x3ff == 0x1f,
+                        )
+                        .is_ok()
+                {
+                    return;
+                }
+                if let Some(surface) = glass.take() {
+                    surface.detach(hwnd);
+                }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -273,6 +309,14 @@ impl Surface {
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
+            if self
+                .glass
+                .try_borrow()
+                .is_ok_and(|surface| surface.is_some())
+            {
+                let _ = EndPaint(hwnd, &paint);
+                return;
+            }
             let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
             let old_brush = SelectObject(dc, brush.into());
             let text_color = if self.high_contrast {
@@ -282,8 +326,6 @@ impl Surface {
             };
             let background = if self.high_contrast {
                 COLORREF(GetSysColor(COLOR_WINDOW))
-            } else if self.glass {
-                COLORREF(0)
             } else {
                 rgb(33, 34, 39)
             };
@@ -429,7 +471,22 @@ const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
 }
 
 fn draw_icon(dc: HDC, action: Action, confirmed: bool, x: i32, y: i32, px: impl Fn(i32) -> i32) {
-    let paths: &[&[(i32, i32)]] = match (action, confirmed) {
+    let paths = icon_paths(action, confirmed);
+    // SAFETY: Each path is a small initialized point slice borrowed for the GDI call.
+    for path in paths {
+        let points: Vec<_> = path
+            .iter()
+            .map(|&(dx, dy)| POINT {
+                x: x + px(dx),
+                y: y + px(dy),
+            })
+            .collect();
+        let _ = unsafe { Polyline(dc, &points) };
+    }
+}
+
+fn icon_paths(action: Action, confirmed: bool) -> &'static [&'static [(i32, i32)]] {
+    match (action, confirmed) {
         (_, true) => &[&[(3, 10), (8, 15), (17, 5)]],
         (Action::Cut, _) => &[
             &[(4, 4), (17, 16)],
@@ -453,17 +510,6 @@ fn draw_icon(dc: HDC, action: Action, confirmed: bool, x: i32, y: i32, px: impl 
             &[(9, 9), (9, 14)],
             &[(12, 9), (12, 14)],
         ],
-    };
-    // SAFETY: Each path is a small initialized point slice borrowed for the GDI call.
-    for path in paths {
-        let points: Vec<_> = path
-            .iter()
-            .map(|&(dx, dy)| POINT {
-                x: x + px(dx),
-                y: y + px(dy),
-            })
-            .collect();
-        let _ = unsafe { Polyline(dc, &points) };
     }
 }
 
