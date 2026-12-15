@@ -10,10 +10,11 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Globalization::GetUserDefaultUILanguage,
-        Graphics::Gdi::*,
         System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Ole::*},
-        UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{Interface, w},
 };
@@ -37,24 +38,39 @@ fn enqueue(source: HWND) {
     if !source.is_invalid()
         && let Some(requests) = REQUESTS.get()
     {
-        let _ = requests.try_send((source.0 as isize, Instant::now()));
+        let _ = requests.try_send(Request::Selection {
+            source: source.0 as isize,
+            at: Instant::now(),
+        });
     }
 }
+
+mod toolbar;
+
+use toolbar::{Action, Surface};
 
 const REFRESH: u32 = WM_APP + 1;
 const MAX_AGE: Duration = Duration::from_millis(650);
 
+#[derive(Clone)]
 struct Selection {
     source: isize,
     at: Instant,
     anchor: POINT,
     text: Vec<u16>,
+    editable: bool,
+    edit_target: Option<Vec<i32>>,
 }
 
-static REQUESTS: OnceLock<SyncSender<(isize, Instant)>> = OnceLock::new();
+enum Request {
+    Selection { source: isize, at: Instant },
+    Edit(Action, Selection, Instant),
+}
+
+static REQUESTS: OnceLock<SyncSender<Request>> = OnceLock::new();
 static PENDING: Mutex<Option<Selection>> = Mutex::new(None);
 thread_local! {
-    static ACTIVE: std::cell::RefCell<Option<Selection>> = const { std::cell::RefCell::new(None) };
+    static ACTIVE: std::cell::RefCell<Surface> = const { std::cell::RefCell::new(Surface::new()) };
 }
 
 // All Win32 calls use handles from the current Windows session. The UI and COM
@@ -68,7 +84,7 @@ fn main() -> windows::core::Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             lpszClassName: class,
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 as usize + 1) as _),
+
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -79,28 +95,13 @@ fn main() -> windows::core::Result<()> {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class,
             w!("Context Actions"),
-            WS_POPUP | WS_BORDER,
+            WS_POPUP,
             0,
             0,
             1,
             1,
             None,
             None,
-            Some(instance),
-            None,
-        )?;
-        let turkish = GetUserDefaultUILanguage() & 0x3ff == 0x1f;
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            if turkish { w!("Kopyala") } else { w!("Copy") },
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            0,
-            0,
-            1,
-            1,
-            Some(popup),
-            Some(HMENU(1 as _)),
             Some(instance),
             None,
         )?;
@@ -165,7 +166,7 @@ extern "system" fn on_selection(
     }
 }
 
-unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<(isize, Instant)>) {
+unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Request>) {
     // SAFETY: COM is initialized and uninitialized on this worker thread.
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -189,7 +190,23 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<(isiz
                     &listener,
                 );
             }
-            while let Ok((source, at)) = receive.recv() {
+            while let Ok(request) = receive.recv() {
+                let (source, at) = match request {
+                    Request::Selection { source, at } => (source, at),
+                    Request::Edit(action, previous, clicked) => {
+                        if let Ok(current) = query(&automation, previous.source, Instant::now())
+                            && current.editable
+                            && current.text == previous.text
+                            && current.anchor == previous.anchor
+                            && previous.edit_target.is_some()
+                            && current.edit_target == previous.edit_target
+                            && clicked.elapsed() <= MAX_AGE
+                        {
+                            toolbar::send_edit(action, previous.source);
+                        }
+                        continue;
+                    }
+                };
                 if at.elapsed() > MAX_AGE || GetForegroundWindow().0 as isize != source {
                     continue;
                 }
@@ -238,12 +255,51 @@ unsafe fn query(
             return Err(reject());
         }
         let anchor = range_anchor(&range)?;
+        let editable = element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|value| value.CurrentIsReadOnly())
+            .is_ok_and(|readonly| !readonly.as_bool())
+            || range
+                .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                .is_ok_and(|mut value| toolbar::attribute_allows_editing(&mut value));
+        let edit_target = editable.then(|| runtime_id(&element)).flatten();
         Ok(Selection {
             source,
             at,
             anchor,
             text: text.to_vec(),
+            editable: edit_target.is_some(),
+            edit_target,
         })
+    }
+}
+
+fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    // SAFETY: UIA returns an owned SAFEARRAY of 32-bit integers. Bound the ID
+    // before copying and destroy the array on all successful allocation paths.
+    unsafe {
+        let array = element.GetRuntimeId().ok()?;
+        if array.is_null() {
+            return None;
+        }
+        let read = || {
+            let low = SafeArrayGetLBound(array, 1).ok()?;
+            let high = SafeArrayGetUBound(array, 1).ok()?;
+            let length = i64::from(high) - i64::from(low) + 1;
+            if !(1..=64).contains(&length) {
+                return None;
+            }
+            (low..=high)
+                .map(|index| {
+                    let mut part = 0_i32;
+                    SafeArrayGetElement(array, &index, (&mut part as *mut i32).cast()).ok()?;
+                    Some(part)
+                })
+                .collect()
+        };
+        let result = read();
+        let _ = SafeArrayDestroy(array);
+        result
     }
 }
 
@@ -293,41 +349,25 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             REFRESH => {
-                let selection = PENDING.lock().ok().and_then(|mut slot| slot.take());
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                ACTIVE.with(|active| active.replace(None));
-                if let Some(selection) = selection
-                    && selection.at.elapsed() <= MAX_AGE
-                    && GetForegroundWindow().0 as isize == selection.source
-                {
-                    show(hwnd, selection.anchor);
-                    ACTIVE.with(|active| active.replace(Some(selection)));
-                    let _ = SetTimer(Some(hwnd), 1, 120, None);
-                }
+                let selected = PENDING.lock().ok().and_then(|mut slot| slot.take());
+                ACTIVE.with(|active| active.borrow_mut().refresh(hwnd, selected));
                 LRESULT(0)
             }
             WM_TIMER => {
-                let keep = ACTIVE.with(|active| {
-                    active.borrow().as_ref().is_some_and(|item| {
-                        item.at.elapsed() < Duration::from_secs(4)
-                            && GetForegroundWindow().0 as isize == item.source
-                    })
-                });
-                if !keep {
-                    dismiss(hwnd);
-                }
+                ACTIVE.with(|active| active.borrow_mut().tick(hwnd));
                 LRESULT(0)
             }
-            WM_COMMAND if wp.0 == 1 => {
-                ACTIVE.with(|active| {
-                    if let Some(item) = active.borrow().as_ref()
-                        && GetForegroundWindow().0 as isize == item.source
-                        && item.at.elapsed() < Duration::from_secs(4)
-                    {
-                        copy(hwnd, &item.text);
-                    }
-                });
-                dismiss(hwnd);
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                ACTIVE.with(|active| active.borrow_mut().pointer(hwnd, message, lp));
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                ACTIVE.with(|active| active.borrow().paint(hwnd));
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+                ACTIVE.with(|active| active.borrow_mut().theme_changed(hwnd));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
@@ -335,71 +375,17 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-unsafe fn show(hwnd: HWND, point: POINT) {
-    // SAFETY: Work area and child window are queried using live Win32 handles.
-    unsafe {
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
-        }
-        let mut dpi = 96;
-        let mut vertical = 96;
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
-        let scale = |dip| dip * dpi as i32 / 96;
-        let (width, height) = (scale(104), scale(48));
-        let work = info.rcWork;
-        if work.right - work.left < width || work.bottom - work.top < height {
-            return;
-        }
-        let margin = scale(5);
-        let x = (point.x - width / 2).clamp(work.left, work.right - width);
-        let y = (point.y - height - scale(14)).clamp(work.top, work.bottom - height);
-        if let Ok(button) = GetDlgItem(Some(hwnd), 1) {
-            let _ = MoveWindow(
-                button,
-                margin,
-                margin,
-                width - 2 * margin - 2,
-                height - 2 * margin - 2,
-                true,
-            );
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
-unsafe fn dismiss(hwnd: HWND) {
-    // SAFETY: The timer and active selection belong to the current UI thread.
-    unsafe {
-        let _ = KillTimer(Some(hwnd), 1);
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        ACTIVE.with(|active| active.replace(None));
-    }
-}
-
-unsafe fn copy(hwnd: HWND, text: &[u16]) {
+unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
     // SAFETY: The allocated block has room for the UTF-16 text and terminator.
     // Successful SetClipboardData transfers ownership to Windows.
     unsafe {
         let Ok(block) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (text.len() + 1) * 2) else {
-            return;
+            return false;
         };
         let output = GlobalLock(block).cast::<u16>();
         if output.is_null() {
             let _ = GlobalFree(Some(block));
-            return;
+            return false;
         }
         std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
         let _ = GlobalUnlock(block);
@@ -412,5 +398,6 @@ unsafe fn copy(hwnd: HWND, text: &[u16]) {
         if !transferred {
             let _ = GlobalFree(Some(block));
         }
+        transferred
     }
 }

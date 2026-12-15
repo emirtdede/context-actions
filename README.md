@@ -1,18 +1,25 @@
 # Context Actions Native
 
-A portable Rust utility for Windows 11. Run context-actions.exe and select text
-in an application that exposes the UI Automation Text pattern and selection events.
-Click Copy on the floating toolbar. Press Ctrl+Alt+Q to quit. The button follows
-the Windows display language (Turkish or English).
+Run the portable x64 executable on Windows 11. Select text in an application
+that exposes Windows UI Automation selection events. The floating toolbar uses
+the Windows Desktop Acrylic backdrop when available and a solid surface in
+high-contrast mode or when DWM rejects the backdrop.
 
-The app uses a bounded COM worker to resolve selections, skips password fields,
-keeps selection text in memory temporarily, and writes to the clipboard only
-when Copy is clicked. It sends no simulated keystrokes and has no network client.
+Copy is available for readable selections. Cut and Delete appear when Windows
+UI Automation reports that the text is editable. Paste also requires Unicode
+text on the clipboard. Click Copy once to see the brief Copied state. The toolbar
+stays open while this state returns to Copy. Turkish and English follow the
+Windows user interface language. Press Ctrl+Alt+Q to quit.
 
-Build on Windows x64 with the stable Rust MSVC toolchain:
+The utility uses a bounded COM worker, excludes password fields, and holds
+the selected text in memory temporarily. Copy writes to the clipboard only
+after an explicit click. Cut, Paste and Delete validate the focused element
+and selected text again before requesting the corresponding Windows keystroke.
+The app has no network client.
+
+Build with the stable Rust MSVC toolchain:
 
     cargo build --locked --release
 
-The executable is at target/release/context-actions.exe. This is an unsigned
-MVP. The initial toolbar includes Copy. Settings, additional actions, Glass,
-animation, installer, and ARM64 qualification are outside this build.
+The executable is target/release/context-actions.exe. The portable binary is
+unsigned. Application compatibility varies with each UI Automation provider.
