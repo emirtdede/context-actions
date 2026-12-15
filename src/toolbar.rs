@@ -107,16 +107,21 @@ impl Surface {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
             self.dpi = dpi as i32;
             self.actions.clear();
+            let has_text = !selection.text.is_empty();
+            let has_clipboard_text = IsClipboardFormatAvailable(13).is_ok();
             self.actions.extend(ACTIONS.into_iter().filter(|action| {
-                *action == Action::Copy
-                    || (selection.editable
-                        && (*action != Action::Paste || IsClipboardFormatAvailable(13).is_ok()))
+                action_available(*action, has_text, selection.editable, has_clipboard_text)
             }));
+            if self.actions.is_empty() {
+                self.hide(hwnd);
+                return;
+            }
             let width = self.px(16) + self.px(76) * self.actions.len() as i32;
             let height = self.px(64);
             let work = info.rcWork;
             let above = selection.anchor.y.saturating_sub(height + self.px(10));
-            if work.right - work.left < width || above < work.top || above > work.bottom - height {
+            let y = if has_text { above } else { above.max(work.top) };
+            if work.right - work.left < width || y < work.top || y > work.bottom - height {
                 self.hide(hwnd);
                 return;
             }
@@ -131,7 +136,7 @@ impl Surface {
                 hwnd,
                 Some(HWND_TOPMOST),
                 x,
-                above,
+                y,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -390,6 +395,14 @@ impl Surface {
     }
 }
 
+fn action_available(action: Action, has_text: bool, editable: bool, clipboard_text: bool) -> bool {
+    match action {
+        Action::Paste => editable && clipboard_text,
+        Action::Copy => has_text,
+        Action::Cut | Action::Delete => editable && has_text,
+    }
+}
+
 const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
     COLORREF(red | green << 8 | blue << 16)
 }
@@ -506,6 +519,16 @@ mod tests {
         assert_eq!(surface.deadline, Some(now + VISIBLE));
         assert_eq!(Action::Copy.label(true, true), "Kopyalandı");
         assert_eq!(Action::Copy.label(true, false), "Kopyala");
+    }
+
+    #[test]
+    fn empty_editable_field_offers_only_paste_when_clipboard_has_text() {
+        let allowed = ACTIONS.map(|action| action_available(action, false, true, true));
+        assert_eq!(allowed, [false, false, true, false]);
+        for action in ACTIONS {
+            assert!(!action_available(action, false, true, false));
+            assert!(!action_available(action, false, false, true));
+        }
     }
 
     #[test]

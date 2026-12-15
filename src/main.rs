@@ -49,6 +49,8 @@ mod toolbar;
 
 use toolbar::{Action, Surface};
 
+const HOTKEY_EXIT: i32 = 1;
+const HOTKEY_SHOW: i32 = 2;
 const REFRESH: u32 = WM_APP + 1;
 const MAX_AGE: Duration = Duration::from_millis(650);
 
@@ -130,16 +132,35 @@ fn main() -> windows::core::Result<()> {
         }
         let _ = RegisterHotKey(
             Some(popup),
-            1,
+            HOTKEY_EXIT,
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             u32::from(b'Q'),
+        );
+        let _ = RegisterHotKey(
+            Some(popup),
+            HOTKEY_SHOW,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            u32::from(VK_SPACE.0),
+        );
+        let focus_hook = SetWinEventHook(
+            EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_FOCUS,
+            None,
+            Some(on_selection),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnregisterHotKey(Some(popup), 1);
+        let _ = UnregisterHotKey(Some(popup), HOTKEY_EXIT);
+        let _ = UnregisterHotKey(Some(popup), HOTKEY_SHOW);
+        if !focus_hook.is_invalid() {
+            let _ = UnhookWinEvent(focus_hook);
+        }
         let _ = UnhookWinEvent(hook);
     }
     Ok(())
@@ -197,7 +218,7 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
                         if let Ok(current) = query(&automation, previous.source, Instant::now())
                             && current.editable
                             && current.text == previous.text
-                            && current.anchor == previous.anchor
+                            && (current.text.is_empty() || current.anchor == previous.anchor)
                             && previous.edit_target.is_some()
                             && current.edit_target == previous.edit_target
                             && clicked.elapsed() <= MAX_AGE
@@ -251,10 +272,12 @@ unsafe fn query(
             return Err(reject());
         }
         let text = range.GetText(16385)?;
-        if text.len() > 16384 || text.contains(&0) || text.to_string().trim().is_empty() {
+        if text.len() > 16384
+            || text.contains(&0)
+            || (!text.is_empty() && text.to_string().trim().is_empty())
+        {
             return Err(reject());
         }
-        let anchor = range_anchor(&range)?;
         let editable = element
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .and_then(|value| value.CurrentIsReadOnly())
@@ -263,6 +286,14 @@ unsafe fn query(
                 .GetAttributeValue(UIA_IsReadOnlyAttributeId)
                 .is_ok_and(|mut value| toolbar::attribute_allows_editing(&mut value));
         let edit_target = editable.then(|| runtime_id(&element)).flatten();
+        let anchor = if text.is_empty() {
+            if edit_target.is_none() || IsClipboardFormatAvailable(13).is_err() {
+                return Err(reject());
+            }
+            caret_anchor(&element, &range)?
+        } else {
+            range_anchor(&range)?
+        };
         Ok(Selection {
             source,
             at,
@@ -270,6 +301,35 @@ unsafe fn query(
             text: text.to_vec(),
             editable: edit_target.is_some(),
             edit_target,
+        })
+    }
+}
+
+fn caret_anchor(
+    element: &IUIAutomationElement,
+    range: &IUIAutomationTextRange,
+) -> windows::core::Result<POINT> {
+    // SAFETY: UIA objects are confined to the initialized selection worker.
+    unsafe {
+        if let Ok(anchor) = range_anchor(range) {
+            return Ok(anchor);
+        }
+        let mut active = windows::core::BOOL(0);
+        if let Ok(pattern) =
+            element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            && let Ok(caret) = pattern.GetCaretRange(&mut active)
+            && active.as_bool()
+            && let Ok(anchor) = range_anchor(&caret)
+        {
+            return Ok(anchor);
+        }
+        let bounds = element.CurrentBoundingRectangle()?;
+        if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+            return Err(windows::core::Error::from_hresult(E_FAIL));
+        }
+        Ok(POINT {
+            x: ((i64::from(bounds.left) + i64::from(bounds.right)) / 2) as i32,
+            y: bounds.top,
         })
     }
 }
@@ -322,7 +382,7 @@ fn range_anchor(range: &IUIAutomationTextRange) -> windows::core::Result<POINT> 
                 SafeArrayGetElement(bounds, &index, (value as *mut f64).cast())?;
             }
             let [left, top, width, height] = values;
-            if !values.iter().all(|value| value.is_finite()) || width <= 0.0 || height <= 0.0 {
+            if !values.iter().all(|value| value.is_finite()) || width < 0.0 || height <= 0.0 {
                 return Err(windows::core::Error::from_hresult(E_FAIL));
             }
             Ok(POINT {
@@ -340,7 +400,11 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
     unsafe {
         match message {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_HOTKEY => {
+            WM_HOTKEY if wp.0 == HOTKEY_SHOW as usize => {
+                enqueue(GetForegroundWindow());
+                LRESULT(0)
+            }
+            WM_HOTKEY if wp.0 == HOTKEY_EXIT as usize => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
