@@ -524,14 +524,16 @@ pub(super) fn hotkey_conflict_notice(hwnd: HWND) {
 }
 
 pub(super) fn restore_defaults(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32) {
-    if save_preferences(DEFAULTS) {
+    let mut ok = save_preferences(DEFAULTS);
+    if ok {
         ENABLED.store(true, Relaxed);
-    } else {
-        notify_save_failed(hwnd);
     }
     // DEFAULTS already stores legacy Preference::Transform = 0, so skip the redundant registry write.
-    save_transform_mask_inner(ALL_TRANSFORMS_MASK, false);
-    save_transform_order(default_transform_order());
+    ok &= save_transform_mask_inner(ALL_TRANSFORMS_MASK, false);
+    ok &= save_transform_order(default_transform_order());
+    if !ok {
+        notify_save_failed(hwnd);
+    }
     refresh_tray_icon(hwnd);
     if is_msix_packaged() {
         enqueue_msix_startup(MsixStartupOp::Set {
@@ -595,8 +597,7 @@ pub(super) fn toggle_transform(transform_index: usize) -> bool {
     }
     let current = TRANSFORM_MASK.load(Relaxed) & ALL_TRANSFORMS_MASK;
     let bit = 1_u32 << transform_index;
-    save_transform_mask(current ^ bit);
-    true
+    save_transform_mask(current ^ bit)
 }
 
 pub(super) fn move_transform(position: usize, delta: isize) -> Option<usize> {
@@ -606,20 +607,19 @@ pub(super) fn move_transform(position: usize, delta: isize) -> Option<usize> {
     }
     let mut order = transform_order();
     order.swap(position, target);
-    save_transform_order(order);
-    Some(target)
+    save_transform_order(order).then_some(target)
 }
 
-pub(super) fn select_all_transforms() {
-    save_transform_mask(ALL_TRANSFORMS_MASK);
+pub(super) fn select_all_transforms() -> bool {
+    save_transform_mask(ALL_TRANSFORMS_MASK)
 }
 
-pub(super) fn clear_all_transforms() {
-    save_transform_mask(0);
+pub(super) fn clear_all_transforms() -> bool {
+    save_transform_mask(0)
 }
 
-pub(super) fn reset_transform_order() {
-    save_transform_order(default_transform_order());
+pub(super) fn reset_transform_order() -> bool {
+    save_transform_order(default_transform_order())
 }
 
 fn direct_transform() -> Option<usize> {
@@ -693,12 +693,26 @@ fn read_transform_order() -> Option<[u8; TRANSFORM_COUNT]> {
         .flatten()
 }
 
-fn save_transform_mask(mask: u32) {
-    save_transform_mask_inner(mask, true);
+fn save_transform_mask(mask: u32) -> bool {
+    save_transform_mask_inner(mask, true)
 }
 
-fn save_transform_mask_inner(mask: u32, sync_legacy_pref: bool) {
+fn save_transform_mask_inner(mask: u32, sync_legacy_pref: bool) -> bool {
     let value = mask & ALL_TRANSFORMS_MASK;
+    // SAFETY: Only this application's transform selection mask is written to HKCU.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            w!("TransformMask"),
+            REG_DWORD.0,
+            Some((&value as *const u32).cast()),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
     TRANSFORM_MASK.store(value, Relaxed);
     if sync_legacy_pref {
         // Keep legacy single-choice preference synced when exactly one transform is active.
@@ -709,34 +723,28 @@ fn save_transform_mask_inner(mask: u32, sync_legacy_pref: bool) {
         };
         let _ = Preference::Transform.set(legacy);
     }
-    // SAFETY: Only this application's transform selection mask is written to HKCU.
-    unsafe {
-        let _ = RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            SETTINGS_KEY,
-            w!("TransformMask"),
-            REG_DWORD.0,
-            Some((&value as *const u32).cast()),
-            size_of::<u32>() as u32,
-        );
-    }
+    true
 }
 
-fn save_transform_order(order: [u8; TRANSFORM_COUNT]) {
-    if let Ok(mut slot) = TRANSFORM_ORDER.lock() {
-        *slot = order;
-    }
+fn save_transform_order(order: [u8; TRANSFORM_COUNT]) -> bool {
     // SAFETY: Only this application's transform order bytes are written to HKCU.
-    unsafe {
-        let _ = RegSetKeyValueW(
+    let status = unsafe {
+        RegSetKeyValueW(
             HKEY_CURRENT_USER,
             SETTINGS_KEY,
             w!("TransformOrder"),
             REG_BINARY.0,
             Some(order.as_ptr().cast()),
             order.len() as u32,
-        );
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
     }
+    if let Ok(mut slot) = TRANSFORM_ORDER.lock() {
+        *slot = order;
+    }
+    true
 }
 
 fn migrate_preferences(value: u32) -> u32 {

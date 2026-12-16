@@ -563,20 +563,23 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     Some(Hit::SelectAll) => {
                         STATE.with(|s| s.borrow_mut().pressed = Some(Hit::SelectAll));
                         SetCapture(hwnd);
-                        if menu::all_transforms_selected() {
-                            menu::clear_all_transforms();
+                        let changed = if menu::all_transforms_selected() {
+                            menu::clear_all_transforms()
                         } else {
-                            menu::select_all_transforms();
+                            menu::select_all_transforms()
+                        };
+                        if changed {
+                            notify_owner();
                         }
-                        notify_owner();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     Some(Hit::ResetOrder) => {
                         if !menu::is_default_transform_order() {
                             STATE.with(|s| s.borrow_mut().pressed = Some(Hit::ResetOrder));
                             SetCapture(hwnd);
-                            menu::reset_transform_order();
-                            notify_owner();
+                            if menu::reset_transform_order() {
+                                notify_owner();
+                            }
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
@@ -757,17 +760,20 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         let target = STATE.with(|s| s.borrow().focus);
                         match target {
                             Some(FocusTarget::SelectAll) => {
-                                if menu::all_transforms_selected() {
-                                    menu::clear_all_transforms();
+                                let changed = if menu::all_transforms_selected() {
+                                    menu::clear_all_transforms()
                                 } else {
-                                    menu::select_all_transforms();
+                                    menu::select_all_transforms()
+                                };
+                                if changed {
+                                    notify_owner();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
                                 }
-                                notify_owner();
-                                let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                             Some(FocusTarget::ResetOrder) => {
-                                if !menu::is_default_transform_order() {
-                                    menu::reset_transform_order();
+                                if !menu::is_default_transform_order()
+                                    && menu::reset_transform_order()
+                                {
                                     STATE.with(|s| {
                                         s.borrow_mut().focus = Some(FocusTarget::SelectAll)
                                     });

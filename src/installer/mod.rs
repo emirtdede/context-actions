@@ -9,12 +9,7 @@ use ops::{
     default_install_dir, detect_existing_install, estimated_size_mb, launch_installed,
     pick_folder_dialog, run_install, run_uninstall, schedule_self_cleanup,
 };
-use std::{
-    cell::{Cell, RefCell},
-    path::PathBuf,
-    sync::Mutex,
-    time::Instant,
-};
+use std::{cell::RefCell, path::PathBuf, sync::Mutex, time::Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -326,7 +321,6 @@ fn cubic_out_vellium(t: f32) -> f32 {
 thread_local! {
     static STATE: RefCell<Option<UiState>> = const { RefCell::new(None) };
     static PAINTER: RefCell<Option<InstallerPainter>> = const { RefCell::new(None) };
-    static MAIN_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 pub(crate) fn parse_cli_mode() -> Option<(Mode, Option<PathBuf>)> {
@@ -448,7 +442,6 @@ pub(crate) fn run(mode: Mode, initial_dir: Option<PathBuf>) -> Result<()> {
             Some(instance),
             None,
         )?;
-        MAIN_HWND.with(|slot| slot.set(hwnd));
         SendMessageW(
             hwnd,
             WM_SETICON,
@@ -4178,5 +4171,62 @@ mod tests {
             r"C:\Users\Test\Apps\Context Actions"
         );
         assert_eq!(sanitize_pasted_path("\r\n\t  "), "");
+    }
+
+    #[test]
+    fn failed_fresh_install_rollback_cleans_created_artifacts_and_preserves_upgrade_backup() {
+        let base = std::env::temp_dir().join(format!("VelliumRollbackTest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Fresh install rollback removes new exe, newly copied docs, newly created shortcut, and empty dir.
+        let fresh_dir = base.join("fresh_app");
+        let shortcut_dir = base.join("shortcuts");
+        std::fs::create_dir_all(&fresh_dir).expect("create fresh dir");
+        std::fs::create_dir_all(&shortcut_dir).expect("create shortcut dir");
+        let fresh_exe = fresh_dir.join(ops::EXE_NAME);
+        let fresh_doc = fresh_dir.join("README.md");
+        let fresh_lnk = shortcut_dir.join("Context Actions.lnk");
+        let fresh_bak = fresh_dir.join("Context Actions.exe.bak");
+        std::fs::write(&fresh_exe, b"new-exe").expect("write exe");
+        std::fs::write(&fresh_doc, b"readme").expect("write doc");
+        std::fs::write(&fresh_lnk, b"lnk").expect("write lnk");
+        ops::rollback_failed_install_files(
+            &fresh_dir,
+            &fresh_exe,
+            &fresh_bak,
+            true,
+            false,
+            false,
+            &[fresh_doc.clone(), fresh_lnk.clone()],
+        );
+        assert!(!fresh_exe.exists());
+        assert!(!fresh_doc.exists());
+        assert!(!fresh_lnk.exists());
+        assert!(!fresh_dir.exists());
+
+        // Upgrade rollback restores previous binary from backup and preserves existing dir.
+        let up_dir = base.join("upgrade_app");
+        std::fs::create_dir_all(&up_dir).expect("create upgrade dir");
+        let up_exe = up_dir.join(ops::EXE_NAME);
+        let up_bak = up_dir.join("Context Actions.exe.bak");
+        let new_lnk = shortcut_dir.join("NewShortcut.lnk");
+        std::fs::write(&up_exe, b"new-v2").expect("write new exe");
+        std::fs::write(&up_bak, b"old-v1").expect("write backup exe");
+        std::fs::write(&new_lnk, b"lnk").expect("write new lnk");
+        ops::rollback_failed_install_files(
+            &up_dir,
+            &up_exe,
+            &up_bak,
+            true,
+            true,
+            true,
+            std::slice::from_ref(&new_lnk),
+        );
+        assert_eq!(std::fs::read(&up_exe).expect("read restored"), b"old-v1");
+        assert!(!up_bak.exists());
+        assert!(!new_lnk.exists());
+        assert!(up_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

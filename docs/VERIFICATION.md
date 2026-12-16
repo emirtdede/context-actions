@@ -12,8 +12,10 @@ link opening, notification-area controls with automatically saved AMOLED
 Settings, opt-in per-user startup (HKCU Run and MSIX `StartupTask`), radial
 wheel with pure circular second-layer sub-wheels, five size presets, three
 display modes, High Contrast support, a built-in 640x420 monochrome Setup and
-Uninstall wizard (`--setup` / `--uninstall`), and local portable ZIP + MSIX
-packaging pipelines.
+Uninstall wizard (`--setup` / `--uninstall`), local portable ZIP + MSIX
+packaging pipelines, and hosted GitHub Actions CI (`windows-2025` x64,
+`windows-11-arm` arm64, `cargo audit`, `cargo deny check`, and unsigned artifact
+uploads).
 
 ## Pending
 
@@ -25,5 +27,5 @@ packaging pipelines.
   announcements.
 - Closing and hover compositor animation and 10,000-cycle / 24-hour endurance
   stress runs.
-- Physical ARM64 hardware qualification and hosted CI workflow execution. The
-  local workflow file alone does not establish that hosted jobs pass.
+- Physical ARM64 desktop hardware qualification beyond hosted `windows-11-arm` CI
+  builds and unit tests.

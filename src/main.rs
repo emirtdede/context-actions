@@ -720,6 +720,18 @@ impl Drop for ClipboardSnapshot {
     }
 }
 
+fn should_fallback_copy_after_failed_replace(
+    clipboard_checked: bool,
+    preserve_existing_clipboard: bool,
+    fallback_protected: bool,
+) -> bool {
+    if clipboard_checked {
+        !preserve_existing_clipboard
+    } else {
+        !fallback_protected
+    }
+}
+
 fn replace_selected_text(
     automation: &IUIAutomation,
     previous: &Selection,
@@ -729,12 +741,14 @@ fn replace_selected_text(
 ) {
     let mut copied = false;
     let mut preserve_existing_clipboard = false;
+    let mut clipboard_checked = false;
     if edit_is_current(automation, previous, clicked) {
         if is_browser_window(previous.source) {
             // Inspect clipboard atomically before mutating it: never clobber rich/non-text items
             // (HTML, RTF, Excel, images, files), oversized payloads, transiently locked clipboards,
             // or password-manager entries carrying monitor/history-exclusion formats.
             let snapshot = unsafe { snapshot_clipboard(hwnd) };
+            clipboard_checked = true;
             match &snapshot {
                 ClipboardSnapshot::ProtectedOrComplex => {
                     if toolbar::send_replacement(replacement, previous.source) {
@@ -786,7 +800,12 @@ fn replace_selected_text(
     // SAFETY: Failed direct insertion falls back to copying the user-requested result unless
     // doing so would destroy non-text or password-manager clipboard content.
     unsafe {
-        if !preserve_existing_clipboard {
+        let fallback_protected = !clipboard_checked && clipboard_is_protected_or_complex(hwnd);
+        if should_fallback_copy_after_failed_replace(
+            clipboard_checked,
+            preserve_existing_clipboard,
+            fallback_protected,
+        ) {
             copied |= !copied && copy(hwnd, replacement);
         }
         let _ = PostMessageW(
@@ -1324,6 +1343,66 @@ fn clipboard_formats_are_plain_text(
     has_unicode
 }
 
+enum OpenClipboardClass {
+    Empty,
+    PlainText(HGLOBAL, usize),
+    ProtectedOrComplex,
+}
+
+unsafe fn classify_open_clipboard() -> OpenClipboardClass {
+    // SAFETY: Caller holds OpenClipboard and will release it with CloseClipboard.
+    unsafe {
+        if CountClipboardFormats() == 0 {
+            return OpenClipboardClass::Empty;
+        }
+        let cur_seq = GetClipboardSequenceNumber();
+        let is_own_restored = LAST_RESTORED_CLIPBOARD_SEQ.load(Ordering::Relaxed)
+            == (u64::from(cur_seq) | RESTORED_SEQ_VALID);
+        let hist_fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        let cloud_fmt = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+        let mut formats = Vec::with_capacity(8);
+        let mut fmt = 0_u32;
+        loop {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                break;
+            }
+            if formats.len() >= 128 {
+                return OpenClipboardClass::ProtectedOrComplex;
+            }
+            formats.push(fmt);
+        }
+        if !clipboard_formats_are_plain_text(&formats, is_own_restored, hist_fmt, cloud_fmt) {
+            return OpenClipboardClass::ProtectedOrComplex;
+        }
+        let Ok(handle) = GetClipboardData(13) else {
+            return OpenClipboardClass::ProtectedOrComplex;
+        };
+        let mem = HGLOBAL(handle.0);
+        let total_units = GlobalSize(mem) / size_of::<u16>();
+        if total_units == 0 || total_units > 2_097_152 {
+            return OpenClipboardClass::ProtectedOrComplex;
+        }
+        OpenClipboardClass::PlainText(mem, total_units)
+    }
+}
+
+unsafe fn clipboard_is_protected_or_complex(hwnd: HWND) -> bool {
+    // SAFETY: Inspects clipboard formats under one OpenClipboard lock without copying payload bytes.
+    unsafe {
+        let owner = IsWindow(Some(hwnd)).as_bool().then_some(hwnd);
+        if OpenClipboard(owner).is_err() {
+            return true;
+        }
+        let protected = matches!(
+            classify_open_clipboard(),
+            OpenClipboardClass::ProtectedOrComplex
+        );
+        let _ = CloseClipboard();
+        protected
+    }
+}
+
 unsafe fn snapshot_clipboard(hwnd: HWND) -> ClipboardSnapshot {
     // SAFETY: Acquires the clipboard lock once and enumerates every present format so rich/Office/
     // HTML/RTF/image/file payloads and password-manager entries (ExcludeClipboardContentFromMonitorProcessing,
@@ -1333,54 +1412,28 @@ unsafe fn snapshot_clipboard(hwnd: HWND) -> ClipboardSnapshot {
         if OpenClipboard(owner).is_err() {
             return ClipboardSnapshot::ProtectedOrComplex;
         }
-        let result = (|| -> ClipboardSnapshot {
-            if CountClipboardFormats() == 0 {
-                return ClipboardSnapshot::Empty;
-            }
-            let cur_seq = GetClipboardSequenceNumber();
-            let is_own_restored = LAST_RESTORED_CLIPBOARD_SEQ.load(Ordering::Relaxed)
-                == (u64::from(cur_seq) | RESTORED_SEQ_VALID);
-            let hist_fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-            let cloud_fmt = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
-            let mut formats = Vec::with_capacity(8);
-            let mut fmt = 0_u32;
-            loop {
-                fmt = EnumClipboardFormats(fmt);
-                if fmt == 0 {
-                    break;
+        let result = match classify_open_clipboard() {
+            OpenClipboardClass::Empty => ClipboardSnapshot::Empty,
+            OpenClipboardClass::ProtectedOrComplex => ClipboardSnapshot::ProtectedOrComplex,
+            OpenClipboardClass::PlainText(mem, total_units) => {
+                let ptr = GlobalLock(mem).cast::<u16>();
+                if ptr.is_null() {
+                    ClipboardSnapshot::ProtectedOrComplex
+                } else {
+                    let slice = std::slice::from_raw_parts(ptr, total_units);
+                    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let mut owned = slice[..len].to_vec();
+                    let _ = GlobalUnlock(mem);
+                    if owned
+                        .last()
+                        .is_some_and(|&u| (0xD800..=0xDBFF).contains(&u))
+                    {
+                        owned.pop();
+                    }
+                    ClipboardSnapshot::Text(owned)
                 }
-                if formats.len() >= 128 {
-                    return ClipboardSnapshot::ProtectedOrComplex;
-                }
-                formats.push(fmt);
             }
-            if !clipboard_formats_are_plain_text(&formats, is_own_restored, hist_fmt, cloud_fmt) {
-                return ClipboardSnapshot::ProtectedOrComplex;
-            }
-            let Ok(handle) = GetClipboardData(13) else {
-                return ClipboardSnapshot::ProtectedOrComplex;
-            };
-            let mem = HGLOBAL(handle.0);
-            let total_units = GlobalSize(mem) / size_of::<u16>();
-            if total_units == 0 || total_units > 2_097_152 {
-                return ClipboardSnapshot::ProtectedOrComplex;
-            }
-            let ptr = GlobalLock(mem).cast::<u16>();
-            if ptr.is_null() {
-                return ClipboardSnapshot::ProtectedOrComplex;
-            }
-            let slice = std::slice::from_raw_parts(ptr, total_units);
-            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let mut owned = slice[..len].to_vec();
-            let _ = GlobalUnlock(mem);
-            if owned
-                .last()
-                .is_some_and(|&u| (0xD800..=0xDBFF).contains(&u))
-            {
-                owned.pop();
-            }
-            ClipboardSnapshot::Text(owned)
-        })();
+        };
         let _ = CloseClipboard();
         result
     }
@@ -1843,5 +1896,21 @@ mod click_tests {
         // Missing CF_UNICODETEXT
         assert!(!clipboard_formats_are_plain_text(&[], false, HIST, CLOUD));
         assert!(!clipboard_formats_are_plain_text(&[2], false, HIST, CLOUD)); // CF_BITMAP
+    }
+
+    #[test]
+    fn fallback_copy_preserves_protected_clipboard_across_browser_and_non_browser_paths() {
+        // Browser path already checked clipboard: preserve when protected, copy when plain/empty.
+        assert!(!should_fallback_copy_after_failed_replace(
+            true, true, false
+        ));
+        assert!(should_fallback_copy_after_failed_replace(true, false, true));
+        // Non-browser or stale-edit path: inspect clipboard symmetrically before fallback copy.
+        assert!(!should_fallback_copy_after_failed_replace(
+            false, false, true
+        ));
+        assert!(should_fallback_copy_after_failed_replace(
+            false, false, false
+        ));
     }
 }

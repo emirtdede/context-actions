@@ -342,6 +342,7 @@ pub(super) fn run_install(
     let target_dir = validate_install_dir(&cfg.install_dir, cfg.locale)?;
     let source_exe = std::env::current_exe()
         .map_err(|e| format!("Could not resolve current executable: {e}"))?;
+    let dir_existed = target_dir.exists();
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Could not create destination folder: {e}"))?;
 
@@ -394,41 +395,73 @@ pub(super) fn run_install(
         replaced_binary = true;
     }
 
-    // Keep backup_exe until shortcuts, Apps & Features registration, and autostart all succeed
-    // so any failure rolls back the installed executable cleanly.
+    // Snapshot pre-existing shortcuts and registration state so any failure in post-steps rolls
+    // back newly created files, shortcuts, and registry entries cleanly without orphans.
+    let desktop_lnk = known_folder(&FOLDERID_Desktop).map(|d| d.join(SHORTCUT_NAME));
+    let start_menu_lnk = known_folder(&FOLDERID_Programs).map(|p| p.join(SHORTCUT_NAME));
+    let had_desktop_lnk = desktop_lnk.as_ref().is_some_and(|p| p.exists());
+    let had_start_menu_lnk = start_menu_lnk.as_ref().is_some_and(|p| p.exists());
+    let had_uninstall_reg = detect_existing_install().is_some();
+    let had_autostart = menu::has_startup_entry();
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut wrote_autostart = false;
+    let mut wrote_uninstall_reg = false;
+
+    // Keep backup_exe until shortcuts, autostart, and Apps & Features registration all succeed
+    // so any failure rolls back cleanly and DisplayVersion is only updated once every step passes.
     let post_steps = (|| -> std::result::Result<(), String> {
         if let Some(src_dir) = source_exe.parent() {
             for doc in DOC_FILES {
                 let src_doc = src_dir.join(doc);
                 let dst_doc = target_dir.join(doc);
                 if src_doc.exists() && !same_path(&src_doc, &dst_doc) {
-                    let _ = fs::copy(&src_doc, &dst_doc);
+                    let existed = dst_doc.exists();
+                    if fs::copy(&src_doc, &dst_doc).is_ok() && !existed {
+                        created_files.push(dst_doc);
+                    }
                 }
             }
         }
 
         report(74, ProgressStage::Shortcuts);
         if cfg.desktop_shortcut
-            && let Some(desktop) = known_folder(&FOLDERID_Desktop)
+            && let Some(ref lnk) = desktop_lnk
         {
-            create_shortcut(&desktop.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
+            create_shortcut(lnk, &target_exe, &target_dir)?;
+            if !had_desktop_lnk {
+                created_files.push(lnk.clone());
+            }
         }
         if cfg.start_menu_shortcut
-            && let Some(programs) = known_folder(&FOLDERID_Programs)
+            && let Some(ref lnk) = start_menu_lnk
         {
-            create_shortcut(&programs.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
+            create_shortcut(lnk, &target_exe, &target_dir)?;
+            if !had_start_menu_lnk {
+                created_files.push(lnk.clone());
+            }
         }
-        register_uninstall_entry(&target_dir, &target_exe)?;
         set_autostart_entry(&target_exe, cfg.autostart)?;
+        wrote_autostart = cfg.autostart;
+        register_uninstall_entry(&target_dir, &target_exe)?;
+        wrote_uninstall_reg = true;
         Ok(())
     })();
 
     if let Err(err) = post_steps {
-        if replaced_binary {
-            let _ = fs::remove_file(&target_exe);
-            if had_existing {
-                let _ = fs::rename(&backup_exe, &target_exe);
-            }
+        rollback_failed_install_files(
+            &target_dir,
+            &target_exe,
+            &backup_exe,
+            replaced_binary,
+            had_existing,
+            dir_existed,
+            &created_files,
+        );
+        if wrote_autostart && !had_autostart {
+            remove_autostart_entry();
+        }
+        if wrote_uninstall_reg && !had_uninstall_reg && !had_existing {
+            delete_reg_tree(UNINSTALL_REG_KEY);
         }
         return Err(err);
     }
@@ -447,6 +480,29 @@ pub(super) fn run_install(
     report(94, ProgressStage::Finalize);
     report(100, ProgressStage::Finalize);
     Ok(target_exe)
+}
+
+pub(super) fn rollback_failed_install_files(
+    target_dir: &Path,
+    target_exe: &Path,
+    backup_exe: &Path,
+    replaced_binary: bool,
+    had_existing: bool,
+    dir_existed: bool,
+    created_files: &[PathBuf],
+) {
+    if replaced_binary {
+        let _ = fs::remove_file(target_exe);
+        if had_existing {
+            let _ = fs::rename(backup_exe, target_exe);
+        }
+    }
+    for path in created_files {
+        let _ = fs::remove_file(path);
+    }
+    if !had_existing && !dir_existed {
+        let _ = fs::remove_dir(target_dir);
+    }
 }
 
 pub(super) fn run_uninstall(

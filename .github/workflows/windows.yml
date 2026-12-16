@@ -21,7 +21,7 @@ jobs:
             architecture: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Prepare Rust
         shell: pwsh
         run: |
@@ -37,7 +37,7 @@ jobs:
       - name: Package unsigned Microsoft Store MSIX
         shell: pwsh
         run: ./scripts/package-msix.ps1 -Architecture ${{ matrix.architecture }} -Binary "target/${{ matrix.target }}/release/context-actions.exe" -Version 1.0.0.0 -Destination dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Context-Actions-${{ matrix.architecture }}-unsigned
           path: |
@@ -49,8 +49,8 @@ jobs:
   dependencies:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo install cargo-audit --locked
-      - run: cargo install cargo-deny --locked
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo install cargo-deny --version 0.22.3 --locked
       - run: cargo audit
       - run: cargo deny check
