@@ -4,15 +4,18 @@ use super::i18n::Locale;
 use crate::menu;
 use std::{
     fs,
-    os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Component, Path, PathBuf},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
+    path::{Component, Path, PathBuf, Prefix},
     process::Command,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, Registry::*},
+        System::{Com::*, Registry::*, SystemInformation::GetSystemDirectoryW, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{Interface, PCWSTR, PWSTR, w},
@@ -124,12 +127,33 @@ pub(super) fn validate_install_dir(
         .into());
     }
     let mut normal_count = 0usize;
-    let mut has_prefix = false;
+    let mut has_disk_prefix = false;
     for comp in path.components() {
         match comp {
-            Component::Prefix(_) => has_prefix = true,
+            Component::Prefix(prefix) => {
+                if !matches!(prefix.kind(), Prefix::Disk(_)) {
+                    return Err(if tr {
+                        "Kurulum klasörü yerel bir sürücü yolu (ör. C:\\...) olmalıdır."
+                    } else {
+                        "Install folder must be a local drive path (e.g. C:\\...)."
+                    }
+                    .into());
+                }
+                has_disk_prefix = true;
+            }
             Component::RootDir => {}
-            Component::Normal(_) => normal_count += 1,
+            Component::Normal(seg) => {
+                normal_count += 1;
+                let seg_lower = seg.to_string_lossy().to_ascii_lowercase();
+                if matches!(seg_lower.as_str(), "windows" | "system32" | "syswow64") {
+                    return Err(if tr {
+                        "Sistem klasörleri kurulum hedefi olarak kullanılamaz."
+                    } else {
+                        "System directories cannot be used as the install destination."
+                    }
+                    .into());
+                }
+            }
             Component::CurDir | Component::ParentDir => {
                 return Err(if tr {
                     "Kurulum yolu göreceli (..) klasör içeremez."
@@ -140,7 +164,7 @@ pub(super) fn validate_install_dir(
             }
         }
     }
-    if !has_prefix || normal_count < 2 {
+    if !has_disk_prefix || normal_count < 2 {
         return Err(if tr {
             "Sürücü kökü yerine uygulamaya özel bir alt klasör seçin."
         } else {
@@ -148,35 +172,26 @@ pub(super) fn validate_install_dir(
         }
         .into());
     }
-    let lower = text.to_ascii_lowercase();
-    for forbidden in [r"\windows", r"\system32", r"\syswow64"] {
-        if lower.contains(forbidden) {
+    // Walk every ancestor component using symlink_metadata (does NOT follow symlinks/junctions)
+    // to block ancestor NTFS junctions, symbolic links, and dangling reparse points.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let mut prefix_path = PathBuf::new();
+    for comp in path.components() {
+        prefix_path.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&prefix_path)
+            && (meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
             return Err(if tr {
-                "Sistem klasörleri kurulum hedefi olarak kullanılamaz."
+                "Kurulum hedefi bir sembolik bağlantı veya dizin bağlantısı üzerinden geçemez."
             } else {
-                "System directories cannot be used as the install destination."
+                "Install destination cannot traverse a symbolic link or directory junction."
             }
             .into());
         }
-    }
-    // Reject symlinks/reparse points on existing target or its existing parent.
-    let mut probe = path.as_path();
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        probe = parent;
-    }
-    if probe.exists()
-        && let Ok(meta) = fs::symlink_metadata(probe)
-        && meta.file_type().is_symlink()
-    {
-        return Err(if tr {
-            "Kurulum hedefi bir sembolik bağlantı üzerinden geçemez."
-        } else {
-            "Install destination cannot point through a symbolic link."
-        }
-        .into());
     }
     Ok(path)
 }
@@ -307,7 +322,43 @@ pub(super) fn run_uninstall(
     report(12, ProgressStage::StopRunning);
     stop_running_toolbar();
 
-    report(38, ProgressStage::RemoveShortcuts);
+    let reg_dir = read_reg_sz(UNINSTALL_REG_KEY, w!("InstallLocation")).map(PathBuf::from);
+    let target_dir = cfg.install_dir.clone().or(reg_dir);
+    let mut deferred_self_dir = None;
+
+    // Remove the installed executable BEFORE deleting Apps & Features registration so a locked
+    // binary never leaves the app orphaned on disk without an uninstaller entry.
+    report(42, ProgressStage::RemoveFiles);
+    if let Some(dir) = target_dir
+        && validate_install_dir(&dir, Locale::En).is_ok()
+        && dir.exists()
+    {
+        let installed_exe = dir.join(EXE_NAME);
+        let backup_exe = dir.join("Context Actions.exe.bak");
+        let self_exe = std::env::current_exe().ok();
+        let is_self = self_exe
+            .as_ref()
+            .is_some_and(|cur| same_path(cur, &installed_exe));
+        if is_self {
+            let _ = fs::remove_file(&backup_exe);
+            for doc in DOC_FILES {
+                let _ = fs::remove_file(dir.join(doc));
+            }
+            deferred_self_dir = Some(dir);
+        } else {
+            if installed_exe.exists() {
+                fs::remove_file(&installed_exe)
+                    .map_err(|e| format!("Could not remove installed executable: {e}"))?;
+            }
+            let _ = fs::remove_file(&backup_exe);
+            for doc in DOC_FILES {
+                let _ = fs::remove_file(dir.join(doc));
+            }
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
+    report(78, ProgressStage::RemoveShortcuts);
     remove_autostart_entry();
     if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
         let _ = fs::remove_file(desktop.join(SHORTCUT_NAME));
@@ -315,40 +366,24 @@ pub(super) fn run_uninstall(
     if let Some(programs) = known_folder(&FOLDERID_Programs) {
         let _ = fs::remove_file(programs.join(SHORTCUT_NAME));
     }
-    let reg_dir = read_reg_sz(UNINSTALL_REG_KEY, w!("InstallLocation")).map(PathBuf::from);
     delete_reg_tree(UNINSTALL_REG_KEY);
     if cfg.delete_user_data {
         delete_reg_tree(PREFS_KEY);
     }
 
-    report(72, ProgressStage::RemoveFiles);
-    let target_dir = cfg.install_dir.clone().or(reg_dir);
-    let mut deferred_self_dir = None;
-    if let Some(dir) = target_dir
-        && validate_install_dir(&dir, Locale::En).is_ok()
-        && dir.exists()
-    {
-        for doc in DOC_FILES {
-            let _ = fs::remove_file(dir.join(doc));
-        }
-        let installed_exe = dir.join(EXE_NAME);
-        let self_exe = std::env::current_exe().ok();
-        if self_exe
-            .as_ref()
-            .is_some_and(|cur| same_path(cur, &installed_exe))
-        {
-            deferred_self_dir = Some(dir);
-        } else {
-            if installed_exe.exists() {
-                fs::remove_file(&installed_exe)
-                    .map_err(|e| format!("Could not remove installed executable: {e}"))?;
-            }
-            let _ = fs::remove_dir(&dir);
-        }
-    }
-
     report(100, ProgressStage::Finalize);
     Ok(deferred_self_dir)
+}
+
+fn system32_dir() -> PathBuf {
+    let mut buf = [0_u16; 260];
+    // SAFETY: Queries the authoritative Windows System32 directory from kernel32.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
+    } else {
+        PathBuf::from(r"C:\Windows\System32")
+    }
 }
 
 pub(super) fn schedule_self_cleanup(dir: &Path) {
@@ -356,14 +391,18 @@ pub(super) fn schedule_self_cleanup(dir: &Path) {
         return;
     }
     let exe = dir.join(EXE_NAME);
-    // Pass paths strictly via environment variables so special characters (&, |, ^, %, spaces)
-    // in user profile paths can never alter command parsing.
-    let _ = Command::new("cmd.exe")
+    let sys32 = system32_dir();
+    let cmd_exe = sys32.join("cmd.exe");
+    let ping_exe = sys32.join("ping.exe");
+    // Launch cmd.exe and ping.exe strictly from System32 and pass target paths via environment
+    // variables so search-order hijacking and cmd metacharacter parsing are impossible.
+    let _ = Command::new(&cmd_exe)
+        .env("VELLIUM_CLEANUP_PING", &ping_exe)
         .env("VELLIUM_CLEANUP_EXE", &exe)
         .env("VELLIUM_CLEANUP_DIR", dir)
         .args([
             "/C",
-            "ping -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1",
+            "\"%VELLIUM_CLEANUP_PING%\" -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1",
         ])
         .creation_flags_no_window()
         .spawn();
@@ -419,18 +458,36 @@ fn stop_running_toolbar() {
     if instances.is_empty() {
         return;
     }
-    // SAFETY: Posts WM_CLOSE to every running Context Actions toolbar instance cleanly.
+    let mut proc_handles = Vec::new();
+    let mut seen_pids = Vec::new();
+    // SAFETY: Opens SYNCHRONIZE-only handles on matching toolbar PIDs before posting WM_CLOSE,
+    // then waits for actual process termination so the Windows .exe image lock is fully released.
     unsafe {
-        for hwnd in instances {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        for hwnd in &instances {
+            let mut pid = 0_u32;
+            GetWindowThreadProcessId(*hwnd, Some(&mut pid));
+            if pid != 0 && !seen_pids.contains(&pid) {
+                seen_pids.push(pid);
+                if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    proc_handles.push(handle);
+                }
+            }
+            let _ = PostMessageW(Some(*hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-    }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if collect_toolbar_windows().is_empty() {
-            break;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        for handle in proc_handles {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            if remaining > 0 {
+                let _ = WaitForSingleObject(handle, remaining);
+            }
+            let _ = CloseHandle(handle);
         }
-        std::thread::sleep(Duration::from_millis(80));
+        while Instant::now() < deadline && !collect_toolbar_windows().is_empty() {
+            std::thread::sleep(Duration::from_millis(60));
+        }
     }
 }
 

@@ -204,35 +204,50 @@ unsafe fn apply_window_chrome(hwnd: HWND) {
     let dark = i32::from(!hc);
     // SAFETY: Applies DWM dark/AMOLED chrome attributes strictly to our owned dialog HWND.
     unsafe {
+        let small_icon = menu::titlebar_icon().unwrap_or_default();
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const i32).cast(),
             size_of::<i32>() as u32,
         );
-        if !hc {
-            let caption = COLORREF(0x0000_0000);
-            let border = COLORREF(0x0024_1E1E);
-            let text_c = COLORREF(0x00F7_F5F5);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                (&caption as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&border as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TEXT_COLOR,
-                (&text_c as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-        }
+        let (caption, border, text_c) = if hc {
+            (
+                COLORREF(DWMWA_COLOR_DEFAULT),
+                COLORREF(DWMWA_COLOR_DEFAULT),
+                COLORREF(DWMWA_COLOR_DEFAULT),
+            )
+        } else {
+            (
+                COLORREF(0x0000_0000),
+                COLORREF(0x0024_1E1E),
+                COLORREF(0x00F7_F5F5),
+            )
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_c as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
     }
 }
 
@@ -572,7 +587,7 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            WM_LBUTTONUP => {
                 let (was_dragging, was_pressed) = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     let was_d = st.dragging;
@@ -588,9 +603,26 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 }
                 LRESULT(0)
             }
-            WM_KEYDOWN => {
+            WM_CAPTURECHANGED => {
+                let changed = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    let was_d = st.dragging;
+                    let was_p = st.pressed.take().is_some();
+                    st.dragging = false;
+                    was_d || was_p
+                });
+                if changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let key = VIRTUAL_KEY(wp.0 as u16);
-                let alt_down = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+                let alt_down = message == WM_SYSKEYDOWN
+                    || (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+                if message == WM_SYSKEYDOWN && !matches!(key, VK_UP | VK_DOWN) {
+                    return DefWindowProcW(hwnd, message, wp, lp);
+                }
                 match key {
                     VK_ESCAPE => {
                         let _ = DestroyWindow(hwnd);
@@ -807,6 +839,26 @@ impl DialogPainter {
                 )?;
                 Ok::<IDWriteTextFormat, windows::core::Error>(fmt)
             };
+            let title_fmt = make(
+                15.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let body_fmt = make(
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let center_fmt = make(
+                12.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let muted_fmt = make(
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
             let mem_dc = CreateCompatibleDC(None);
             if mem_dc.is_invalid() {
                 return Err(windows::core::Error::from_hresult(E_FAIL));
@@ -816,26 +868,10 @@ impl DialogPainter {
                 target,
                 brush,
                 stroke,
-                title_fmt: make(
-                    15.5,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )?,
-                body_fmt: make(
-                    13.0,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )?,
-                center_fmt: make(
-                    12.0,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                )?,
-                muted_fmt: make(
-                    11.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )?,
+                title_fmt,
+                body_fmt,
+                center_fmt,
+                muted_fmt,
                 mem_dc,
                 bitmap: HBITMAP::default(),
                 old_bitmap: HGDIOBJ::default(),

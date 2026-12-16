@@ -756,35 +756,50 @@ unsafe fn apply_window_chrome(hwnd: HWND) {
     let dark = i32::from(!hc);
     // SAFETY: Applies DWM dark/AMOLED caption attributes strictly to our About window.
     unsafe {
+        let small_icon = menu::titlebar_icon().unwrap_or_default();
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const i32).cast(),
             size_of::<i32>() as u32,
         );
-        if !hc {
-            let caption = COLORREF(0x0000_0000);
-            let border = COLORREF(0x0024_1E1E);
-            let text = COLORREF(0x00F7_F5F5);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                (&caption as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&border as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TEXT_COLOR,
-                (&text as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-        }
+        let (caption, border, text) = if hc {
+            (
+                COLORREF(DWMWA_COLOR_DEFAULT),
+                COLORREF(DWMWA_COLOR_DEFAULT),
+                COLORREF(DWMWA_COLOR_DEFAULT),
+            )
+        } else {
+            (
+                COLORREF(0x0000_0000),
+                COLORREF(0x0024_1E1E),
+                COLORREF(0x00F7_F5F5),
+            )
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
     }
 }
 
@@ -1487,6 +1502,76 @@ impl AboutPainter {
             };
             let ui = w!("Segoe UI Variable");
             let mono = w!("Cascadia Mono");
+            let title_fmt = make(
+                ui,
+                21.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let section_fmt = make(
+                ui,
+                13.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let card_title_fmt = make(
+                ui,
+                15.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let body_fmt = make(
+                ui,
+                12.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let body_wrap_fmt = make(
+                ui,
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let small_fmt = make(
+                ui,
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let small_bold_fmt = make(
+                ui,
+                11.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let mono_fmt = make(
+                mono,
+                9.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let center_small_fmt = make(
+                ui,
+                10.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let badge_fmt = make(
+                ui,
+                9.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
             let mem_dc = CreateCompatibleDC(None);
             if mem_dc.is_invalid() {
                 return Err(windows::core::Error::from_hresult(E_FAIL));
@@ -1496,76 +1581,16 @@ impl AboutPainter {
                 target,
                 brush,
                 stroke_round,
-                title_fmt: make(
-                    ui,
-                    21.0,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                section_fmt: make(
-                    ui,
-                    13.5,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                card_title_fmt: make(
-                    ui,
-                    15.5,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                body_fmt: make(
-                    ui,
-                    12.0,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                body_wrap_fmt: make(
-                    ui,
-                    11.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                )?,
-                small_fmt: make(
-                    ui,
-                    11.0,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                small_bold_fmt: make(
-                    ui,
-                    11.5,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                mono_fmt: make(
-                    mono,
-                    9.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                center_small_fmt: make(
-                    ui,
-                    10.5,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                badge_fmt: make(
-                    ui,
-                    9.5,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
+                title_fmt,
+                section_fmt,
+                card_title_fmt,
+                body_fmt,
+                body_wrap_fmt,
+                small_fmt,
+                small_bold_fmt,
+                mono_fmt,
+                center_small_fmt,
+                badge_fmt,
                 mem_dc,
                 bitmap: HBITMAP::default(),
                 old_bitmap: HGDIOBJ::default(),
@@ -2605,7 +2630,29 @@ impl AboutPainter {
                 self.target.FillRoundedRectangle(&thumb_rect, &self.brush);
             }
 
-            let _ = self.target.EndDraw(None, None);
+            if let Err(err) = self.target.EndDraw(None, None) {
+                if err.code() == D2DERR_RECREATE_TARGET {
+                    let props = D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                    };
+                    if let Ok(target) = self.factory.CreateDCRenderTarget(&props)
+                        && let Ok(brush) =
+                            target.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
+                    {
+                        self.target = target;
+                        self.brush = brush;
+                    }
+                }
+                return;
+            }
             let _ = BitBlt(
                 dc,
                 client.left,

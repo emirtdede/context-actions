@@ -1,16 +1,15 @@
 #![windows_subsystem = "windows"]
 
 use std::{
-    sync::{
-        Mutex, OnceLock,
-        mpsc::{SyncSender, sync_channel},
-    },
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use windows::{
     ApplicationModel::{Activation::ActivationKind, AppInstance},
     Win32::{
         Foundation::*,
+        Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
         System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Ole::*, Threading::*},
         UI::{
             Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*,
@@ -160,9 +159,92 @@ enum Request {
     Replace(Selection, Vec<u16>, Instant),
 }
 
+struct Mailbox {
+    latest_selection: Option<(isize, Instant, bool)>,
+    commands: VecDeque<Request>,
+    closed: bool,
+}
+
+struct WorkerQueue {
+    inner: Mutex<Mailbox>,
+    wake: Condvar,
+}
+
+impl WorkerQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(Mailbox {
+                latest_selection: None,
+                commands: VecDeque::with_capacity(8),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn try_send(&self, request: Request) -> std::result::Result<(), ()> {
+        let Ok(mut state) = self.inner.lock() else {
+            return Err(());
+        };
+        if state.closed {
+            return Err(());
+        }
+        match request {
+            Request::Selection {
+                source,
+                at,
+                allow_caret,
+            } => {
+                // Coalesce noisy selection bursts to the freshest event so the final selection
+                // is never dropped and edit commands are never starved.
+                state.latest_selection = Some((source, at, allow_caret));
+            }
+            cmd => {
+                if state.commands.len() >= 16 {
+                    return Err(());
+                }
+                state.commands.push_back(cmd);
+            }
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn recv(&self) -> Option<Request> {
+        let mut state = self.inner.lock().ok()?;
+        loop {
+            if let Some(cmd) = state.commands.pop_front() {
+                return Some(cmd);
+            }
+            if let Some((source, at, allow_caret)) = state.latest_selection.take() {
+                return Some(Request::Selection {
+                    source,
+                    at,
+                    allow_caret,
+                });
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.wake.wait(state).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.closed = true;
+            state.latest_selection = None;
+            state.commands.clear();
+            self.wake.notify_all();
+        }
+    }
+}
+
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
-static REQUESTS: OnceLock<SyncSender<Request>> = OnceLock::new();
-static PENDING: Mutex<Option<Selection>> = Mutex::new(None);
+static REQUESTS: OnceLock<Arc<WorkerQueue>> = OnceLock::new();
+// Outer Option distinguishes "already consumed by an earlier REFRESH" (None)
+// from "worker explicitly reported selection cleared" (Some(None)).
+static PENDING: Mutex<Option<Option<Selection>>> = Mutex::new(None);
 thread_local! {
     static CLICK_START: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
     static LAST_CLICK: std::cell::Cell<Option<Click>> = const { std::cell::Cell::new(None) };
@@ -214,14 +296,14 @@ fn main() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
-        let (send, receive) = sync_channel(4);
-        let _ = REQUESTS.set(send);
+        let queue = Arc::new(WorkerQueue::new());
+        let _ = REQUESTS.set(Arc::clone(&queue));
         let target = popup.0 as isize;
-        std::thread::Builder::new()
+        let worker_handle = std::thread::Builder::new()
             .name("selection".into())
             .spawn(move || {
                 // The worker initializes and uses its own MTA; no COM object crosses threads.
-                resolve_events(target, receive);
+                resolve_events(target, &queue);
             })
             .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
 
@@ -267,6 +349,10 @@ fn main() -> windows::core::Result<()> {
         let _ = UnregisterHotKey(Some(popup), HOTKEY_SHOW);
         let _ = UnhookWindowsHookEx(mouse_hook);
         let _ = UnhookWinEvent(hook);
+        if let Some(queue) = REQUESTS.get() {
+            queue.close();
+        }
+        let _ = worker_handle.join();
     }
     Ok(())
 }
@@ -371,7 +457,7 @@ extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT
     }
 }
 
-unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Request>) {
+unsafe fn resolve_events(target: isize, queue: &WorkerQueue) {
     // SAFETY: COM is initialized and uninitialized on this worker thread.
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -386,16 +472,18 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
             }
             let listener: IUIAutomationEventHandler = SelectionEvents.into();
             let root = automation.GetRootElement().ok();
-            if let Some(root) = &root {
-                let _ = automation.AddAutomationEventHandler(
-                    UIA_Text_TextSelectionChangedEventId,
-                    root,
-                    TreeScope_Subtree,
-                    None,
-                    &listener,
-                );
-            }
-            while let Ok(request) = receive.recv() {
+            let registered = root.as_ref().is_some_and(|root| {
+                automation
+                    .AddAutomationEventHandler(
+                        UIA_Text_TextSelectionChangedEventId,
+                        root,
+                        TreeScope_Subtree,
+                        None,
+                        &listener,
+                    )
+                    .is_ok()
+            });
+            while let Some(request) = queue.recv() {
                 let (source, at, allow_caret) = match request {
                     Request::Selection {
                         source,
@@ -430,11 +518,21 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
                     .ok()
                     .filter(|item| allow_caret || !item.text.is_empty());
                 if let Ok(mut slot) = PENDING.lock() {
-                    *slot = selection;
+                    *slot = Some(selection);
                 }
-                if PostMessageW(Some(HWND(target as _)), REFRESH, WPARAM(0), LPARAM(0)).is_err() {
+                let target_hwnd = HWND(target as _);
+                if PostMessageW(Some(target_hwnd), REFRESH, WPARAM(0), LPARAM(0)).is_err()
+                    && !IsWindow(Some(target_hwnd)).as_bool()
+                {
                     break;
                 }
+            }
+            if registered && let Some(root) = &root {
+                let _ = automation.RemoveAutomationEventHandler(
+                    UIA_Text_TextSelectionChangedEventId,
+                    root,
+                    &listener,
+                );
             }
         }
         CoUninitialize();
@@ -451,16 +549,17 @@ fn replace_selected_text(
     let mut copied = false;
     if edit_is_current(automation, previous, clicked) {
         if is_browser_window(previous.source) {
-            // SAFETY: Snapshot any prior Unicode text before temporary paste-based replacement,
-            // then restore it if nothing else touched the clipboard.
+            // SAFETY: Snapshot prior Unicode text without truncating normal payloads, use private
+            // clipboard exclusion formats for the transient paste AND for restoring prior text so
+            // password-manager secrets on the clipboard can never leak to Win+V or Cloud Clipboard.
             let prior = unsafe { read_clipboard_text(hwnd) };
-            copied = unsafe { copy(hwnd, replacement) };
+            copied = unsafe { copy_with_privacy(hwnd, replacement, true) };
             let seq_after = unsafe { GetClipboardSequenceNumber() };
             if copied && toolbar::send_edit(Action::Paste, previous.source) {
                 if let Some(prev_text) = prior {
                     std::thread::sleep(Duration::from_millis(160));
                     if unsafe { GetClipboardSequenceNumber() } == seq_after {
-                        let _ = unsafe { copy(hwnd, &prev_text) };
+                        let _ = unsafe { copy_with_privacy(hwnd, &prev_text, true) };
                     }
                 }
                 return;
@@ -734,6 +833,9 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                if let Some(queue) = REQUESTS.get() {
+                    queue.close();
+                }
                 settings::close();
                 ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
@@ -747,7 +849,13 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             ACTIVATE_EXISTING => {
                 let _ = settings::open(hwnd);
-                ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.update_theme(hwnd);
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+                    }
+                });
                 LRESULT(0)
             }
             registered
@@ -760,7 +868,13 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             menu::TRAY_EVENT if matches!(lp.0 as u32, WM_LBUTTONUP | WM_LBUTTONDBLCLK) => {
                 let _ = settings::open(hwnd);
-                ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.update_theme(hwnd);
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+                    }
+                });
                 LRESULT(0)
             }
             menu::TRAY_EVENT if matches!(lp.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
@@ -769,6 +883,13 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     ACTIVE.with(|active| {
                         if let Ok(mut toolbar) = active.try_borrow_mut() {
                             toolbar.dismiss(hwnd);
+                        } else {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                toolbar::PANEL_DISMISS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
                     });
                 }
@@ -782,20 +903,33 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.dismiss(hwnd);
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
                     }
                 });
                 LRESULT(0)
             }
             toolbar::PANEL_CHOICE => {
-                let choice = ACTIVE.with(|active| active.borrow_mut().take_for_menu(hwnd));
-                if let Some(selection) = choice {
-                    menu::toolbar_menu(hwnd, wp.0, selection, Some(lp.0 as usize));
+                let choice = ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        Some(toolbar.take_for_menu(hwnd))
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                        None
+                    }
+                });
+                if let Some(Some(selection)) = choice {
+                    let chosen = (lp.0 != 0).then_some(lp.0 as usize);
+                    menu::toolbar_menu(hwnd, wp.0, selection, chosen);
                 }
                 LRESULT(0)
             }
             menu::TOOL_MENU => {
                 let selected = ACTIVE.with(|active| {
-                    let mut toolbar = active.borrow_mut();
+                    let Ok(mut toolbar) = active.try_borrow_mut() else {
+                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                        return None;
+                    };
                     if toolbar.open_panel(hwnd, wp.0) {
                         None
                     } else {
@@ -808,34 +942,74 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             REFRESH => {
-                let selected = PENDING.lock().ok().and_then(|mut slot| slot.take());
-                ACTIVE.with(|active| active.borrow_mut().refresh(hwnd, selected));
+                let busy = ACTIVE.with(|active| {
+                    let Ok(mut toolbar) = active.try_borrow_mut() else {
+                        return true;
+                    };
+                    if let Some(selected) = PENDING.lock().ok().and_then(|mut slot| slot.take()) {
+                        toolbar.refresh(hwnd, selected);
+                    }
+                    false
+                });
+                if busy {
+                    let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
-                ACTIVE.with(|active| active.borrow_mut().tick(hwnd));
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                ACTIVE.with(|active| active.borrow_mut().pointer(hwnd, message, lp));
-                LRESULT(0)
-            }
-            WM_PAINT => {
                 ACTIVE.with(|active| {
-                    if let Ok(surface) = active.try_borrow() {
-                        surface.paint(hwnd);
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.tick(hwnd);
                     }
                 });
                 LRESULT(0)
             }
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.pointer(hwnd, message, lp);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let painted = ACTIVE.with(|active| {
+                    if let Ok(surface) = active.try_borrow() {
+                        surface.paint(hwnd);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !painted {
+                    // Always validate the update region on re-entrant WM_PAINT so Windows never
+                    // spins infinitely re-delivering WM_PAINT.
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_DISPLAYCHANGE => {
-                ACTIVE.with(|active| active.borrow_mut().reset_graphics(hwnd));
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.reset_graphics(hwnd);
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                    }
+                });
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
                 menu::refresh_tray_icon(hwnd);
-                ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.update_theme(hwnd);
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                    }
+                });
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
@@ -845,6 +1019,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
 
 unsafe fn read_clipboard_text(hwnd: HWND) -> Option<Vec<u16>> {
     // SAFETY: Reads CF_UNICODETEXT into an owned Vec<u16> while the clipboard lock is held.
+    // Returns None if the clipboard payload exceeds 2M UTF-16 units (~4 MB) rather than truncating.
     unsafe {
         if IsClipboardFormatAvailable(13).is_err() || OpenClipboard(Some(hwnd)).is_err() {
             return None;
@@ -852,15 +1027,25 @@ unsafe fn read_clipboard_text(hwnd: HWND) -> Option<Vec<u16>> {
         let result = (|| -> Option<Vec<u16>> {
             let handle = GetClipboardData(13).ok()?;
             let mem = HGLOBAL(handle.0);
+            let total_units = GlobalSize(mem) / size_of::<u16>();
+            if total_units == 0 || total_units > 2_097_152 {
+                return None;
+            }
             let ptr = GlobalLock(mem).cast::<u16>();
             if ptr.is_null() {
                 return None;
             }
-            let max_units = (GlobalSize(mem) / size_of::<u16>()).min(16_384);
-            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let slice = std::slice::from_raw_parts(ptr, total_units);
             let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let owned = slice[..len].to_vec();
+            let mut owned = slice[..len].to_vec();
             let _ = GlobalUnlock(mem);
+            // Never split a trailing UTF-16 high surrogate.
+            if owned
+                .last()
+                .is_some_and(|&u| (0xD800..=0xDBFF).contains(&u))
+            {
+                owned.pop();
+            }
             Some(owned)
         })();
         let _ = CloseClipboard();
@@ -868,7 +1053,30 @@ unsafe fn read_clipboard_text(hwnd: HWND) -> Option<Vec<u16>> {
     }
 }
 
-unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
+unsafe fn set_clipboard_dword(format_name: PCWSTR, value: u32) {
+    // SAFETY: Registers a standard Windows clipboard metadata format and transfers an owned DWORD block.
+    unsafe {
+        let fmt = RegisterClipboardFormatW(format_name);
+        if fmt == 0 {
+            return;
+        }
+        let Ok(block) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>()) else {
+            return;
+        };
+        let ptr = GlobalLock(block).cast::<u32>();
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(block));
+            return;
+        }
+        *ptr = value;
+        let _ = GlobalUnlock(block);
+        if SetClipboardData(fmt, Some(HANDLE(block.0))).is_err() {
+            let _ = GlobalFree(Some(block));
+        }
+    }
+}
+
+unsafe fn copy_with_privacy(hwnd: HWND, text: &[u16], exclude_from_history: bool) -> bool {
     // SAFETY: The allocated block has room for the UTF-16 text and terminator.
     // Successful SetClipboardData transfers ownership to Windows.
     unsafe {
@@ -886,6 +1094,11 @@ unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
         if OpenClipboard(Some(hwnd)).is_ok() {
             transferred =
                 EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(block.0))).is_ok();
+            if transferred && exclude_from_history {
+                set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
+                set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
+                set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+            }
             let _ = CloseClipboard();
         }
         if !transferred {
@@ -893,6 +1106,11 @@ unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
         }
         transferred
     }
+}
+
+unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
+    // SAFETY: Explicit user Copy action writes Unicode text to the clipboard normally.
+    unsafe { copy_with_privacy(hwnd, text, false) }
 }
 
 #[cfg(test)]
@@ -951,5 +1169,45 @@ mod click_tests {
         assert!(has_background_arg(["--silent"]));
         assert!(!has_background_arg(["--setup"]));
         assert!(!has_background_arg(std::iter::empty::<&str>()));
+    }
+
+    #[test]
+    fn worker_queue_coalesces_selection_bursts_and_prioritizes_commands() {
+        let queue = WorkerQueue::new();
+        let now = Instant::now();
+        for source in 1..=20 {
+            assert!(
+                queue
+                    .try_send(Request::Selection {
+                        source,
+                        at: now,
+                        allow_caret: false,
+                    })
+                    .is_ok()
+            );
+        }
+        let sel = Selection {
+            source: 99,
+            at: now,
+            anchor: POINT { x: 10, y: 20 },
+            text: vec![b'a' as u16],
+            editable: true,
+            protected: false,
+            edit_target: Some(vec![1]),
+        };
+        assert!(queue.try_send(Request::Edit(Action::Cut, sel, now)).is_ok());
+
+        // Edit command must dequeue ahead of coalesced selection burst.
+        assert!(matches!(
+            queue.recv(),
+            Some(Request::Edit(Action::Cut, _, _))
+        ));
+        // Only the freshest selection (source == 20) survives coalescing.
+        assert!(matches!(
+            queue.recv(),
+            Some(Request::Selection { source: 20, .. })
+        ));
+        queue.close();
+        assert!(queue.recv().is_none());
     }
 }

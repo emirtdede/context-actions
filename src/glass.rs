@@ -58,6 +58,7 @@ pub(super) struct Glass {
     menu_format: IDWriteTextFormat,
     pager_format: IDWriteTextFormat,
     dimensions: (i32, i32, bool),
+    supports_host_backdrop: bool,
     host_backdrop_on: bool,
 }
 
@@ -71,7 +72,7 @@ impl Glass {
                     let queue = CreateDispatcherQueueController(DispatcherQueueOptions {
                         dwSize: size_of::<DispatcherQueueOptions>() as u32,
                         threadType: DQTYPE_THREAD_CURRENT,
-                        apartmentType: DQTAT_COM_STA,
+                        apartmentType: DQTAT_COM_NONE,
                     });
                     if queue.is_err() {
                         CoUninitialize();
@@ -170,12 +171,15 @@ impl Glass {
             let subwheel_format = create_subwheel_format(&write)?;
             let subhub_sub_format = create_subhub_sub_format(&write)?;
             let on = 1_i32;
-            DwmSetWindowAttribute(
+            // DWMWA_USE_HOSTBACKDROPBRUSH is Windows 11 (22000+) only. Treat failure as
+            // non-fatal so Windows 10 (19041+) still renders crisp DirectComposition surfaces.
+            let dwm_backdrop_ok = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_HOSTBACKDROPBRUSH,
                 (&on as *const i32).cast(),
                 4,
-            )?;
+            )
+            .is_ok();
             let target = compositor
                 .cast::<ICompositorDesktopInterop>()?
                 .CreateDesktopWindowTarget(hwnd, true)?;
@@ -188,21 +192,29 @@ impl Glass {
             let geometry = compositor.CreateRoundedRectangleGeometry()?;
             backdrop_layer.SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
 
-            let backdrop = compositor.CreateSpriteVisual()?;
-            backdrop.SetRelativeSizeAdjustment(fill)?;
-            backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
-            let tint = compositor.CreateSpriteVisual()?;
-            tint.SetRelativeSizeAdjustment(fill)?;
             let tint_brush = compositor.CreateColorBrushWithColor(Color {
                 A: 48,
                 R: 22,
                 G: 28,
                 B: 40,
             })?;
-            tint.SetBrush(&tint_brush)?;
-            let bg_children = backdrop_layer.Children()?;
-            bg_children.InsertAtTop(&backdrop)?;
-            bg_children.InsertAtTop(&tint)?;
+            let host_brush = dwm_backdrop_ok
+                .then(|| compositor.CreateHostBackdropBrush().ok())
+                .flatten();
+            let supports_host_backdrop = host_brush.is_some();
+            if let Some(brush) = host_brush {
+                let backdrop = compositor.CreateSpriteVisual()?;
+                backdrop.SetRelativeSizeAdjustment(fill)?;
+                backdrop.SetBrush(&brush)?;
+                let tint = compositor.CreateSpriteVisual()?;
+                tint.SetRelativeSizeAdjustment(fill)?;
+                tint.SetBrush(&tint_brush)?;
+                let bg_children = backdrop_layer.Children()?;
+                bg_children.InsertAtTop(&backdrop)?;
+                bg_children.InsertAtTop(&tint)?;
+            } else {
+                let _ = backdrop_layer.SetIsVisible(false);
+            }
 
             let foreground = compositor.CreateSpriteVisual()?;
             let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
@@ -234,7 +246,8 @@ impl Glass {
                 menu_format,
                 pager_format,
                 dimensions: (1, 1, false),
-                host_backdrop_on: true,
+                supports_host_backdrop,
+                host_backdrop_on: supports_host_backdrop,
             })
         }
     }
@@ -267,9 +280,11 @@ impl Glass {
         let scale = toolbar.dpi as f32 / 96.0;
         let circular = toolbar.is_circular();
         let theme = super::menu::Preference::Theme.get();
-        let use_backdrop =
-            !toolbar.high_contrast && transparency_enabled() && matches!(theme, 0 | 3 | 4);
-        if self.host_backdrop_on != use_backdrop {
+        let use_backdrop = self.supports_host_backdrop
+            && !toolbar.high_contrast
+            && transparency_enabled()
+            && matches!(theme, 0 | 3 | 4);
+        if self.supports_host_backdrop && self.host_backdrop_on != use_backdrop {
             let flag = i32::from(use_backdrop);
             // SAFETY: Toggles DWM host backdrop attribute solely on our owned popup HWND.
             let _ = unsafe {
@@ -1259,7 +1274,15 @@ impl DcPainter {
                     toolbar.high_contrast,
                 );
                 let finish = self.target.EndDraw(None, None);
-                if finish.is_err() {
+                if let Err(err) = finish {
+                    if err.code() == D2DERR_RECREATE_TARGET
+                        && let Ok(target) = Self::create_target(&self.factory)
+                        && let Ok(brush) =
+                            target.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)
+                    {
+                        self.target = target;
+                        self.brush = brush;
+                    }
                     return false;
                 }
                 return BitBlt(

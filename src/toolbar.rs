@@ -647,13 +647,20 @@ impl Surface {
                 .min((work.bottom - work.top) * 96 / height)
                 .max(1);
             let (width, height) = (self.px(width), self.px(height));
-            let above = selection.anchor.y.saturating_sub(height + self.px(10));
-            let below = selection.anchor.y.saturating_add(self.px(25));
-            let y = if above >= work.top { above } else { below };
-            if work.right - work.left < width || y < work.top || y > work.bottom - height {
+            if work.right - work.left < width || work.bottom - work.top < height {
                 self.hide(hwnd);
                 return;
             }
+            let above = selection.anchor.y.saturating_sub(height + self.px(10));
+            let below = selection.anchor.y.saturating_add(self.px(25));
+            let preferred_y = if above >= work.top {
+                above
+            } else if below <= work.bottom - height {
+                below
+            } else {
+                selection.anchor.y.saturating_sub(height / 2)
+            };
+            let y = preferred_y.clamp(work.top, work.bottom - height);
             let x = (selection.anchor.x - width / 2).clamp(work.left, work.right - width);
             self.copied_until = None;
             self.hover = None;
@@ -993,17 +1000,31 @@ impl Surface {
         // SAFETY: The toolbar owns hwnd. Its Composition resources are bound to this thread.
         unsafe {
             let mut glass = self.glass.borrow_mut();
-            if let Some(surface) = glass.as_mut() {
-                let mut bounds = RECT::default();
-                if GetClientRect(hwnd, &mut bounds).is_ok()
-                    && surface
-                        .draw(self, bounds.right, bounds.bottom, menu::tr())
-                        .is_ok()
+            let mut bounds = RECT::default();
+            if GetClientRect(hwnd, &mut bounds).is_ok()
+                && let Some(surface) = glass.as_mut()
+            {
+                if surface
+                    .draw(self, bounds.right, bounds.bottom, menu::tr())
+                    .is_ok()
                 {
                     return;
                 }
-                if let Some(surface) = glass.take() {
-                    surface.detach();
+                if let Some(broken) = glass.take() {
+                    broken.detach();
+                }
+                // Attempt one immediate DirectComposition rebuild (including WARP fallback)
+                // so GPU TDR / display resets recover visibly on WS_EX_NOREDIRECTIONBITMAP.
+                if let Ok(mut rebuilt) = glass::Glass::new(hwnd) {
+                    if rebuilt
+                        .draw(self, bounds.right, bounds.bottom, menu::tr())
+                        .is_ok()
+                    {
+                        *glass = Some(rebuilt);
+                        self.glass_retry_after.set(None);
+                        return;
+                    }
+                    rebuilt.detach();
                 }
                 self.glass_retry_after
                     .set(Some(Instant::now() + Duration::from_secs(2)));

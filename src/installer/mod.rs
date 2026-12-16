@@ -620,7 +620,8 @@ fn hit_test(st: &UiState, win_x: f32, win_y: f32) -> Option<Hit> {
     }
     let rtl = st.locale.is_rtl();
 
-    // Open language menu intercepts hits on top of everything.
+    // Open language menu intercepts ALL hits on top of everything so clicking its padding
+    // or outside never falls through to controls underneath.
     if st.lang_menu_open
         && let Some(anchor) = lang_dropdown_anchor(st)
     {
@@ -632,6 +633,7 @@ fn hit_test(st: &UiState, win_x: f32, win_y: f32) -> Option<Hit> {
         if anchor.contains(cx, cy) {
             return Some(Hit::LangDropdown);
         }
+        return None;
     }
 
     // Titlebar controls.
@@ -1426,6 +1428,108 @@ impl InstallerPainter {
                 }
                 Ok(fmt)
             };
+            let titlebar_fmt = make(
+                12.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let h1_fmt = make(
+                26.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let h2_fmt = make(
+                22.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let h3_fmt = make(
+                18.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let sheet_title_fmt = make(
+                17.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let desc_fmt = make(
+                13.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            )?;
+            let cta_primary_fmt = make(
+                15.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let cta_compact_fmt = make(
+                14.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let cta_soft_fmt = make(
+                14.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let link_fmt = make(
+                13.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let footer_fmt = make(
+                12.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let label_bold_fmt = make(
+                13.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let label_small_fmt = make(
+                12.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let input_fmt = make(
+                12.2,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let check_fmt = make(
+                12.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                false,
+            )?;
+            let hint_fmt = make(
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let error_bang_fmt = make(
+                30.0,
+                DWRITE_FONT_WEIGHT_EXTRA_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
             let mem_dc = CreateCompatibleDC(None);
             if mem_dc.is_invalid() {
                 return Err(windows::core::Error::from_hresult(E_FAIL));
@@ -1435,108 +1539,23 @@ impl InstallerPainter {
                 target,
                 brush,
                 stroke_round,
-                titlebar_fmt: make(
-                    12.0,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                h1_fmt: make(
-                    26.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                h2_fmt: make(
-                    22.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                h3_fmt: make(
-                    18.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                sheet_title_fmt: make(
-                    17.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                desc_fmt: make(
-                    13.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    true,
-                )?,
-                cta_primary_fmt: make(
-                    15.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                cta_compact_fmt: make(
-                    14.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                cta_soft_fmt: make(
-                    14.0,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                link_fmt: make(
-                    13.0,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                footer_fmt: make(
-                    12.0,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
-                label_bold_fmt: make(
-                    13.0,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                label_small_fmt: make(
-                    12.0,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                input_fmt: make(
-                    12.2,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                check_fmt: make(
-                    12.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    false,
-                )?,
-                hint_fmt: make(
-                    11.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                )?,
-                error_bang_fmt: make(
-                    30.0,
-                    DWRITE_FONT_WEIGHT_EXTRA_BOLD,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    false,
-                )?,
+                titlebar_fmt,
+                h1_fmt,
+                h2_fmt,
+                h3_fmt,
+                sheet_title_fmt,
+                desc_fmt,
+                cta_primary_fmt,
+                cta_compact_fmt,
+                cta_soft_fmt,
+                link_fmt,
+                footer_fmt,
+                label_bold_fmt,
+                label_small_fmt,
+                input_fmt,
+                check_fmt,
+                hint_fmt,
+                error_bang_fmt,
                 mem_dc,
                 bitmap: HBITMAP::default(),
                 old_bitmap: HGDIOBJ::default(),
@@ -2232,7 +2251,7 @@ impl InstallerPainter {
                 });
             let layer = self.target.CreateLayer(None).ok();
             let clipped = if let (Ok(geo), Some(lay)) = (&clip_geo, &layer) {
-                let params = D2D1_LAYER_PARAMETERS {
+                let mut params = D2D1_LAYER_PARAMETERS {
                     contentBounds: card_d2d,
                     geometricMask: std::mem::ManuallyDrop::new(Some(geo.clone().into())),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -2242,6 +2261,9 @@ impl InstallerPainter {
                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
                 self.target.PushLayer(&params, lay);
+                // Direct2D PushLayer borrows geometricMask without taking COM ownership; drop
+                // the extra cloned ManuallyDrop reference immediately while `clip_geo` stays live.
+                std::mem::ManuallyDrop::drop(&mut params.geometricMask);
                 true
             } else {
                 false
@@ -2821,7 +2843,27 @@ impl InstallerPainter {
             };
             self.stroke_rr(card_d2d, CARD_RADIUS, rim_color, 1.0);
 
-            if self.target.EndDraw(None, None).is_err() {
+            if let Err(err) = self.target.EndDraw(None, None) {
+                if err.code() == D2DERR_RECREATE_TARGET {
+                    let props = D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                    };
+                    if let Ok(target) = self.factory.CreateDCRenderTarget(&props)
+                        && let Ok(brush) =
+                            target.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
+                    {
+                        self.target = target;
+                        self.brush = brush;
+                    }
+                }
                 return;
             }
 
@@ -3254,6 +3296,18 @@ mod tests {
         );
         assert!(
             validate_install_dir(std::path::Path::new(r"C:\Windows\System32\App"), Locale::Tr)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new("C:/Windows/System32/App"), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"\\server\share\dir\App"), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"\\?\C:\Users\Test\App"), Locale::En)
                 .is_err()
         );
         assert!(

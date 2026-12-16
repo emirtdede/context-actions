@@ -185,11 +185,16 @@ const TRAY_DARK_ICO: &[u8] = include_bytes!("../assets/tray-dark.ico");
 const APP_ICO: &[u8] = include_bytes!("../assets/app.ico");
 
 thread_local! {
-    static TRAY_ICON: Cell<Option<(bool, HICON)>> = const { Cell::new(None) };
-    static TITLEBAR_ICON: Cell<Option<(bool, HICON)>> = const { Cell::new(None) };
+    static TRAY_ICON_WHITE: Cell<Option<HICON>> = const { Cell::new(None) };
+    static TRAY_ICON_DARK: Cell<Option<HICON>> = const { Cell::new(None) };
+    static TITLEBAR_ICON_WHITE: Cell<Option<HICON>> = const { Cell::new(None) };
+    static TITLEBAR_ICON_DARK: Cell<Option<HICON>> = const { Cell::new(None) };
     static APP_ICON: Cell<Option<HICON>> = const { Cell::new(None) };
     static APP_ICON_SMALL: Cell<Option<HICON>> = const { Cell::new(None) };
 }
+
+static MSIX_STARTUP_ENABLED: AtomicBool = AtomicBool::new(false);
+static MSIX_STARTUP_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn is_msix_packaged() -> bool {
     std::env::current_exe()
@@ -274,36 +279,37 @@ fn load_ico_frame(ico: &[u8], width: i32, height: i32) -> Option<HICON> {
 
 pub(super) fn tray_icon() -> Option<HICON> {
     let light = light_taskbar();
-    TRAY_ICON.with(|slot| {
-        if let Some((cached_light, icon)) = slot.get() {
-            if cached_light == light {
-                return Some(icon);
-            }
-            // SAFETY: Replacing our owned cached tray HICON after taskbar theme change.
-            let _ = unsafe { DestroyIcon(icon) };
-            slot.set(None);
+    let slot_ref = if light {
+        &TRAY_ICON_DARK
+    } else {
+        &TRAY_ICON_WHITE
+    };
+    slot_ref.with(|slot| {
+        if let Some(icon) = slot.get() {
+            return Some(icon);
         }
         // SAFETY: Read standard small icon dimensions for the current DPI.
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
         let ico = if light { TRAY_DARK_ICO } else { TRAY_WHITE_ICO };
         let icon = load_ico_frame(ico, w, h)?;
-        slot.set(Some((light, icon)));
+        slot.set(Some(icon));
         Some(icon)
     })
 }
 
 pub(super) fn titlebar_icon() -> Option<HICON> {
     let light_hc = high_contrast_light_caption();
-    TITLEBAR_ICON.with(|slot| {
-        if let Some((cached_light, icon)) = slot.get() {
-            if cached_light == light_hc {
-                return Some(icon);
-            }
-            // SAFETY: Replacing our owned cached titlebar HICON after High Contrast change.
-            let _ = unsafe { DestroyIcon(icon) };
-            slot.set(None);
+    let slot_ref = if light_hc {
+        &TITLEBAR_ICON_DARK
+    } else {
+        &TITLEBAR_ICON_WHITE
+    };
+    slot_ref.with(|slot| {
+        if let Some(icon) = slot.get() {
+            return Some(icon);
         }
         // SAFETY: Read standard small icon dimensions for the window caption bar.
+        // Light and dark variants stay alive until process shutdown so live windows/classes never hold a destroyed HICON.
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
         let ico = if light_hc {
             TRAY_DARK_ICO
@@ -311,7 +317,7 @@ pub(super) fn titlebar_icon() -> Option<HICON> {
             TRAY_WHITE_ICO
         };
         let icon = load_ico_frame(ico, w, h)?;
-        slot.set(Some((light_hc, icon)));
+        slot.set(Some(icon));
         Some(icon)
     })
 }
@@ -343,21 +349,18 @@ pub(super) fn app_icon_large() -> Option<HICON> {
 }
 
 pub(super) fn release_icon() {
-    if let Some((_, icon)) = TRAY_ICON.with(Cell::take) {
-        // SAFETY: The shell icon has already been removed and this is our owned handle.
-        let _ = unsafe { DestroyIcon(icon) };
-    }
-    if let Some((_, icon)) = TITLEBAR_ICON.with(Cell::take) {
-        // SAFETY: Owned icon handle created by this thread.
-        let _ = unsafe { DestroyIcon(icon) };
-    }
-    if let Some(icon) = APP_ICON.with(Cell::take) {
-        // SAFETY: Owned icon handle created by this thread.
-        let _ = unsafe { DestroyIcon(icon) };
-    }
-    if let Some(icon) = APP_ICON_SMALL.with(Cell::take) {
-        // SAFETY: Owned icon handle created by this thread.
-        let _ = unsafe { DestroyIcon(icon) };
+    for slot_ref in [
+        &TRAY_ICON_WHITE,
+        &TRAY_ICON_DARK,
+        &TITLEBAR_ICON_WHITE,
+        &TITLEBAR_ICON_DARK,
+        &APP_ICON,
+        &APP_ICON_SMALL,
+    ] {
+        if let Some(icon) = slot_ref.with(Cell::take) {
+            // SAFETY: All windows and the shell icon have been removed before shutdown cleanup.
+            let _ = unsafe { DestroyIcon(icon) };
+        }
     }
 }
 
@@ -717,53 +720,44 @@ fn save_preferences(value: u32) {
     }
 }
 
-fn query_msix_startup_state() -> Option<StartupTaskState> {
-    std::thread::spawn(|| {
-        // SAFETY: Initializes MTA on a dedicated short-lived thread so WinRT join never blocks STA.
+pub(super) fn refresh_msix_startup_async(notify_hwnd: HWND, notify_msg: u32) {
+    if !is_msix_packaged() {
+        return;
+    }
+    if MSIX_STARTUP_BUSY.swap(true, Relaxed) {
+        return;
+    }
+    let target = notify_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        // SAFETY: Dedicated MTA background thread so WinRT StartupTask never blocks WH_MOUSE_LL on the UI thread.
         let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         let state = StartupTask::GetAsync(h!("ContextActionsStartup"))
             .ok()
             .and_then(|op| op.join().ok())
             .and_then(|task| task.State().ok());
         if init {
-            // SAFETY: Matches CoInitializeEx on this helper thread.
+            // SAFETY: Matches CoInitializeEx on this background thread.
             unsafe { CoUninitialize() };
         }
-        state
-    })
-    .join()
-    .ok()
-    .flatten()
-}
-
-fn toggle_msix_startup(disable: bool) -> Option<StartupTaskState> {
-    std::thread::spawn(move || {
-        // SAFETY: Initializes MTA on a dedicated short-lived thread for WinRT StartupTask calls.
-        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let result = (|| -> Option<StartupTaskState> {
-            let task = StartupTask::GetAsync(h!("ContextActionsStartup"))
-                .ok()?
-                .join()
-                .ok()?;
-            if disable {
-                let _ = task.Disable();
-                task.State().ok()
-            } else {
-                task.RequestEnableAsync().ok()?.join().ok()
+        let enabled = matches!(
+            state,
+            Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+        );
+        MSIX_STARTUP_ENABLED.store(enabled, Relaxed);
+        MSIX_STARTUP_BUSY.store(false, Relaxed);
+        if target != 0 && notify_msg != 0 {
+            // SAFETY: Posts a non-blocking refresh notification to our Settings HWND if still alive.
+            unsafe {
+                let hwnd = HWND(target as _);
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = PostMessageW(Some(hwnd), notify_msg, WPARAM(0), LPARAM(0));
+                }
             }
-        })();
-        if init {
-            // SAFETY: Matches CoInitializeEx on this helper thread.
-            unsafe { CoUninitialize() };
         }
-        result
-    })
-    .join()
-    .ok()
-    .flatten()
+    });
 }
 
-fn open_windows_startup_settings(hwnd: HWND) {
+pub(super) fn open_windows_startup_settings(hwnd: HWND) {
     let uri = wide("ms-settings:startupapps");
     // SAFETY: Fixed Windows Settings URI for Startup Apps.
     let _ = unsafe {
@@ -780,10 +774,7 @@ fn open_windows_startup_settings(hwnd: HWND) {
 
 pub(super) fn has_startup_entry() -> bool {
     if is_msix_packaged() {
-        return matches!(
-            query_msix_startup_state(),
-            Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
-        );
+        return MSIX_STARTUP_ENABLED.load(Relaxed);
     }
     let mut bytes = 0;
     // SAFETY: Only the size of this app's startup value is queried.
@@ -800,17 +791,65 @@ pub(super) fn has_startup_entry() -> bool {
     }) == ERROR_SUCCESS
 }
 
+pub(super) fn toggle_startup_async(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32, enabled: bool) {
+    if is_msix_packaged() {
+        if MSIX_STARTUP_BUSY.swap(true, Relaxed) {
+            return;
+        }
+        let target = notify_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            // SAFETY: Runs WinRT StartupTask off the UI thread so WH_MOUSE_LL is never blocked.
+            let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let result = (|| -> Option<StartupTaskState> {
+                let task = StartupTask::GetAsync(h!("ContextActionsStartup"))
+                    .ok()?
+                    .join()
+                    .ok()?;
+                if enabled {
+                    let _ = task.Disable();
+                    task.State().ok()
+                } else {
+                    task.RequestEnableAsync().ok()?.join().ok()
+                }
+            })();
+            if init {
+                // SAFETY: Matches CoInitializeEx on this background thread.
+                unsafe { CoUninitialize() };
+            }
+            let now_enabled = matches!(
+                result,
+                Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+            );
+            MSIX_STARTUP_ENABLED.store(now_enabled, Relaxed);
+            MSIX_STARTUP_BUSY.store(false, Relaxed);
+            let open_settings_uri = match result {
+                Some(StartupTaskState::DisabledByUser | StartupTaskState::DisabledByPolicy)
+                    if !enabled =>
+                {
+                    1_usize
+                }
+                None => 1_usize,
+                _ => 0_usize,
+            };
+            if target != 0 && notify_msg != 0 {
+                // SAFETY: Posts completion state to our Settings HWND on the UI thread.
+                unsafe {
+                    let h = HWND(target as _);
+                    if IsWindow(Some(h)).as_bool() {
+                        let _ =
+                            PostMessageW(Some(h), notify_msg, WPARAM(open_settings_uri), LPARAM(0));
+                    }
+                }
+            }
+        });
+        return;
+    }
+    toggle_startup(hwnd, enabled);
+}
+
 pub(super) fn toggle_startup(hwnd: HWND, enabled: bool) {
     if is_msix_packaged() {
-        match toggle_msix_startup(enabled) {
-            Some(StartupTaskState::DisabledByUser | StartupTaskState::DisabledByPolicy)
-                if !enabled =>
-            {
-                open_windows_startup_settings(hwnd);
-            }
-            Some(_) => {}
-            None => open_windows_startup_settings(hwnd),
-        }
+        toggle_startup_async(hwnd, HWND::default(), 0, enabled);
         return;
     }
     use std::os::windows::ffi::OsStrExt;

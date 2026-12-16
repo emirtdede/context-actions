@@ -36,6 +36,8 @@ use windows::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 const TRANSFORM_CHANGED: u32 = WM_APP + 12;
+const REBUILD_UI: u32 = WM_APP + 13;
+const STARTUP_SYNC: u32 = WM_APP + 14;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -295,12 +297,14 @@ pub(super) fn open(owner: HWND) -> Result<()> {
             Some(WPARAM(ICON_SMALL as usize)),
             Some(LPARAM(small_icon.0 as isize)),
         );
+        WINDOW.with(|slot| slot.set(hwnd));
         if let Err(error) = populate(hwnd) {
+            WINDOW.with(|slot| slot.set(HWND::default()));
             let _ = DestroyWindow(hwnd);
             return Err(error);
         }
-        WINDOW.with(|slot| slot.set(hwnd));
         apply_theme(hwnd);
+        menu::refresh_msix_startup_async(hwnd, STARTUP_SYNC);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         Ok(())
@@ -986,29 +990,40 @@ fn apply_theme(hwnd: HWND) {
             (&dark_title as *const i32).cast(),
             size_of::<i32>() as u32,
         );
-        if !high_contrast {
-            let caption = rgb(0, 0, 0);
-            let border = rgb(30, 30, 36);
-            let text = rgb(245, 245, 247);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CAPTION_COLOR,
-                (&caption as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&border as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TEXT_COLOR,
-                (&text as *const COLORREF).cast(),
-                size_of::<COLORREF>() as u32,
-            );
-        }
+        let small_icon = menu::titlebar_icon().unwrap_or_default();
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
+        let (caption, border, text) = if high_contrast {
+            (
+                COLORREF(DWMWA_COLOR_DEFAULT),
+                COLORREF(DWMWA_COLOR_DEFAULT),
+                COLORREF(DWMWA_COLOR_DEFAULT),
+            )
+        } else {
+            (rgb(0, 0, 0), rgb(30, 30, 36), rgb(245, 245, 247))
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text as *const COLORREF).cast(),
+            size_of::<COLORREF>() as u32,
+        );
         let colors = if high_contrast {
             system_palette()
         } else {
@@ -2603,7 +2618,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         pref.set(stored);
                         if id == 101 {
                             OWNER.with(|owner| menu::refresh_tray_icon(owner.get()));
-                            rebuild(hwnd);
+                            let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
                         } else {
                             invalidate_preview(hwnd);
                         }
@@ -2622,13 +2637,18 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         }
                         2 => {
                             OWNER.with(|owner| {
-                                menu::toggle_startup(owner.get(), menu::has_startup_entry());
+                                menu::toggle_startup_async(
+                                    owner.get(),
+                                    hwnd,
+                                    STARTUP_SYNC,
+                                    menu::has_startup_entry(),
+                                );
                             });
                             set_check(HWND(lp.0 as _), menu::has_startup_entry());
                         }
                         3 => {
                             OWNER.with(|owner| menu::restore_defaults(owner.get()));
-                            rebuild(hwnd);
+                            let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
                         }
                         4 => {
                             super::about::open(hwnd);
@@ -2654,6 +2674,20 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     let summary = menu::wide(&transform_summary());
                     let _ = SetWindowTextW(picker, PCWSTR(summary.as_ptr()));
                     let _ = InvalidateRect(Some(picker), None, false);
+                }
+                LRESULT(0)
+            }
+            REBUILD_UI => {
+                rebuild(hwnd);
+                LRESULT(0)
+            }
+            STARTUP_SYNC => {
+                if let Ok(check) = GetDlgItem(Some(hwnd), 2) {
+                    set_check(check, menu::has_startup_entry());
+                    let _ = InvalidateRect(Some(check), None, false);
+                }
+                if wp.0 != 0 {
+                    menu::open_windows_startup_settings(hwnd);
                 }
                 LRESULT(0)
             }
