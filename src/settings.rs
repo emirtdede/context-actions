@@ -339,7 +339,7 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
         )?;
         control(
             w!("BUTTON"),
-            localized(("Uygulamadan çık", "Exit app")),
+            localized(("Çıkış", "Exit app")),
             5,
             WS_TABSTOP,
             (498, 374, 98, 26),
@@ -438,6 +438,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
                 LRESULT(0)
+            }
+            WM_CTLCOLORSTATIC => {
+                let dc = HDC(wp.0 as _);
+                let _ = SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                let _ = SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
+                LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
             }
             WM_DPICHANGED => {
                 let bounds = &*(lp.0 as *const RECT);

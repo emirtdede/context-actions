@@ -428,9 +428,22 @@ mod tests {
                 let mut toolbar = Surface::new();
                 toolbar.actions = vec![Action::Cut, Action::Copy, Action::Paste, Action::Delete];
                 toolbar.enabled = vec![Action::Copy];
-                let result = surface.draw(&toolbar, 320, 64, true);
+                let first = surface.draw(&toolbar, 320, 64, true);
+                toolbar.panel = Some(super::super::Panel {
+                    kind: 4,
+                    items: vec![(2, "Düz metin olarak kopyala".into())],
+                    page: 0,
+                    page_size: 7,
+                    hover: None,
+                    pressed: None,
+                    original: RECT::default(),
+                    toolbar_y: 0,
+                    list_y: 64,
+                    width: 320,
+                });
+                let second = surface.draw(&toolbar, 320, 110, true);
                 surface.detach(hwnd);
-                result
+                first.and(second)
             })();
             let _ = DestroyWindow(hwnd);
             result
