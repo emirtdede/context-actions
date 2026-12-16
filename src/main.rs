@@ -48,6 +48,7 @@ fn enqueue(source: HWND, allow_caret: bool) {
 }
 
 mod menu;
+mod settings;
 mod text;
 mod toolbar;
 
@@ -170,6 +171,9 @@ fn main() -> windows::core::Result<()> {
         menu::notify_icon(popup, true);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if settings::dispatch(&mut msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -246,7 +250,9 @@ extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT
             ]
             .contains(&(message.0 as u32))
         {
-            menu::dismiss_menu_on_click((*(data.0 as *const MSLLHOOKSTRUCT)).pt);
+            let point = (*(data.0 as *const MSLLHOOKSTRUCT)).pt;
+            menu::dismiss_menu_on_click(point);
+            toolbar::dismiss_panel_outside(point);
         }
         if code == HC_ACTION as i32
             && (message.0 == WM_LBUTTONDOWN as usize || message.0 == WM_LBUTTONUP as usize)
@@ -627,6 +633,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_DESTROY => {
                 menu::notify_icon(hwnd, false);
+                menu::release_icon();
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -639,7 +646,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             menu::TRAY_EVENT if lp.0 as u32 == WM_RBUTTONUP || lp.0 as u32 == WM_LBUTTONUP => {
-                menu::tray_menu(hwnd);
+                let _ = settings::open(hwnd);
                 ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
                 LRESULT(0)
             }
@@ -647,10 +654,32 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 menu::replacement_feedback(hwnd, wp.0 != 0);
                 LRESULT(0)
             }
+            toolbar::PANEL_DISMISS => {
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.dismiss(hwnd);
+                    }
+                });
+                LRESULT(0)
+            }
+            toolbar::PANEL_CHOICE => {
+                let choice = ACTIVE.with(|active| active.borrow_mut().take_for_menu(hwnd));
+                if let Some(selection) = choice {
+                    menu::toolbar_menu(hwnd, wp.0, selection, Some(lp.0 as usize));
+                }
+                LRESULT(0)
+            }
             menu::TOOL_MENU => {
-                let selected = ACTIVE.with(|active| active.borrow_mut().take_for_menu(hwnd));
-                if let Some(selected) = selected {
-                    menu::toolbar_menu(hwnd, wp.0, selected);
+                let selected = ACTIVE.with(|active| {
+                    let mut toolbar = active.borrow_mut();
+                    if toolbar.open_panel(hwnd, wp.0) {
+                        None
+                    } else {
+                        toolbar.take_for_menu(hwnd)
+                    }
+                });
+                if let Some(selection) = selected {
+                    menu::toolbar_menu(hwnd, wp.0, selection, None);
                 }
                 LRESULT(0)
             }

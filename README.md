@@ -25,7 +25,8 @@ Search and Translate open the provider you choose in your default browser.
 Transform offers local Unicode, casing, whitespace, line and encoding operations.
 It replaces safe, single-line results in supported editable fields and copies
 results in read-only fields or when a transformation cannot be inserted safely.
-Click the Context Actions notification-area icon to open the settings menu.
+Click the Context Actions notification-area icon to open the settings window.
+The Transform and More panels open next to the toolbar and use its material.
 Changes save automatically. Choose the theme, language, horizontal or radial
 layout, icon and label display, size, visible actions, and browser providers.
 Transform can open its menu or run one assigned operation directly.

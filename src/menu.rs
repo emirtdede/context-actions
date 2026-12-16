@@ -55,7 +55,7 @@ impl Preference {
         ((PREFERENCES.load(Relaxed) >> shift) & mask) as usize
     }
 
-    fn set(self, choice: usize) {
+    pub(super) fn set(self, choice: usize) {
         let (shift, mask) = self.field();
         let old = PREFERENCES.load(Relaxed);
         save_preferences((old & !(mask << shift)) | ((choice as u32 & mask) << shift));
@@ -88,7 +88,7 @@ pub(super) fn tr() -> bool {
     }
 }
 
-fn wide(value: &str) -> Vec<u16> {
+pub(super) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
@@ -104,32 +104,6 @@ impl Menu {
         let label = wide(if tr() { localized.0 } else { localized.1 });
         // SAFETY: Win32 copies the string synchronously.
         let _ = unsafe { AppendMenuW(self.0, MF_STRING | flags, id, PCWSTR(label.as_ptr())) };
-    }
-
-    fn submenu(&self, localized: (&str, &str), fill: impl FnOnce(&Menu)) {
-        let Some(child) = Menu::new() else { return };
-        fill(&child);
-        let label = wide(if tr() { localized.0 } else { localized.1 });
-        // SAFETY: On success the parent owns the submenu and releases it recursively.
-        if unsafe { AppendMenuW(self.0, MF_POPUP, child.0.0 as usize, PCWSTR(label.as_ptr())) }
-            .is_ok()
-        {
-            std::mem::forget(child);
-        }
-    }
-
-    fn choices(
-        &self,
-        label: (&str, &str),
-        pref: Preference,
-        base: usize,
-        choices: &[(&str, &str)],
-    ) {
-        self.submenu(label, |menu| {
-            for (value, label) in choices.iter().copied().enumerate() {
-                menu.item(base + value, label, checked(pref.get() == value));
-            }
-        });
     }
 
     fn choose(&self, hwnd: HWND) -> usize {
@@ -217,6 +191,39 @@ impl Drop for Menu {
     }
 }
 
+thread_local! {
+    static TRAY_ICON: Cell<Option<HICON>> = const { Cell::new(None) };
+}
+
+pub(super) fn tray_icon() -> Option<HICON> {
+    TRAY_ICON.with(|slot| {
+        if let Some(icon) = slot.get() {
+            return Some(icon);
+        }
+        // SAFETY: The embedded PNG remains alive for the icon creation call.
+        let icon = unsafe {
+            CreateIconFromResourceEx(
+                include_bytes!("../assets/tray-64.png"),
+                true,
+                0x0003_0000,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
+        }
+        .ok()?;
+        slot.set(Some(icon));
+        Some(icon)
+    })
+}
+
+pub(super) fn release_icon() {
+    if let Some(icon) = TRAY_ICON.with(Cell::take) {
+        // SAFETY: The shell icon has already been removed and this is our owned handle.
+        let _ = unsafe { DestroyIcon(icon) };
+    }
+}
+
 pub(super) fn notify_icon(hwnd: HWND, add: bool) {
     // SAFETY: The structure and shared system icon remain valid throughout Shell_NotifyIconW.
     unsafe {
@@ -226,7 +233,8 @@ pub(super) fn notify_icon(hwnd: HWND, add: bool) {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: TRAY_EVENT,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: tray_icon()
+                .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default()),
             ..Default::default()
         };
         for (target, unit) in data.szTip.iter_mut().zip("Context Actions".encode_utf16()) {
@@ -236,163 +244,21 @@ pub(super) fn notify_icon(hwnd: HWND, add: bool) {
     }
 }
 
-pub(super) fn tray_menu(hwnd: HWND) {
-    let Some(menu) = Menu::new() else { return };
-    let enabled = ENABLED.load(Relaxed);
-    menu.item(
-        1,
-        if enabled {
-            ("Duraklat", "Pause")
-        } else {
-            ("Devam et", "Resume")
-        },
-        MF_ENABLED,
-    );
-    let startup = has_startup_entry();
-    menu.item(
-        4,
-        ("Windows ile başlat", "Start with Windows"),
-        if startup { MF_CHECKED } else { MF_ENABLED },
-    );
-    menu.choices(
-        ("Tema", "Theme"),
-        Preference::Theme,
-        10,
-        &[
-            ("Windows Cam", "Windows Glass"),
-            ("Siyah", "Black"),
-            ("Beyaz", "White"),
-            ("Mica", "Mica"),
-            ("Acrylic", "Acrylic"),
-        ],
-    );
-    menu.choices(
-        ("Dil", "Language"),
-        Preference::Language,
-        20,
-        &[
-            ("Sistem", "System"),
-            ("Türkçe", "Turkish"),
-            ("İngilizce", "English"),
-        ],
-    );
-    menu.choices(
-        ("Düzen", "Layout"),
-        Preference::Layout,
-        30,
-        &[("Yatay", "Horizontal"), ("Yuvarlak", "Radial")],
-    );
-    menu.choices(
-        ("Düğme içeriği", "Button content"),
-        Preference::Content,
-        40,
-        &[
-            ("İkon ve yazı", "Icon and label"),
-            ("Yalnızca ikon", "Icon only"),
-            ("Yalnızca yazı", "Label only"),
-        ],
-    );
-    menu.choices(
-        ("Boyut", "Size"),
-        Preference::Size,
-        50,
-        &[
-            ("Normal", "Normal"),
-            ("Küçük", "Small"),
-            ("Büyük", "Large"),
-            ("Çok büyük", "Extra large"),
-        ],
-    );
-    menu.choices(
-        ("Arama motoru", "Search engine"),
-        Preference::Search,
-        60,
-        &[
-            ("Google", "Google"),
-            ("Bing", "Bing"),
-            ("DuckDuckGo", "DuckDuckGo"),
-            ("Her seferinde sor", "Ask every time"),
-        ],
-    );
-    menu.choices(
-        ("Çeviri servisi ve dil", "Translation service and language"),
-        Preference::Translation,
-        70,
-        &[
-            ("Google Çeviri → Türkçe", "Google Translate → Turkish"),
-            ("Google Çeviri → İngilizce", "Google Translate → English"),
-            ("DeepL → Türkçe", "DeepL → Turkish"),
-            ("DeepL → İngilizce", "DeepL → English"),
-        ],
-    );
-    menu.submenu(("Görünen işlemler", "Visible actions"), |child| {
-        for (index, action) in super::toolbar::ACTIONS.into_iter().enumerate() {
-            child.item(
-                100 + index,
-                (action.label(true, false), action.label(false, false)),
-                checked(visible(index)),
-            );
-        }
-    });
-    menu.submenu(("Dönüştür düğmesi", "Transform button"), |child| {
-        child.item(
-            200,
-            ("Menüyü aç", "Open menu"),
-            checked(Preference::Transform.get() == 0),
-        );
-        for (index, (_, turkish, english)) in text::TRANSFORMS.iter().enumerate() {
-            child.item(
-                201 + index,
-                (turkish, english),
-                checked(Preference::Transform.get() == index + 1),
-            );
-        }
-    });
-    menu.item(5, ("Varsayılanlara dön", "Restore defaults"), MF_ENABLED);
-    menu.item(2, ("Hakkında", "About"), MF_ENABLED);
-    menu.item(3, ("Çıkış", "Exit"), MF_ENABLED);
-    match menu.choose(hwnd) {
-        1 => ENABLED.store(!enabled, Relaxed),
-        2 => {
-            let text = if tr() {
-                w!("Context Actions 1.0.0\nVellium Teknoloji A.Ş.\nYerel metin araçları")
-            } else {
-                w!("Context Actions 1.0.0\nVellium Teknoloji A.Ş.\nLocal text tools")
-            };
-            // SAFETY: Dialog strings are static and the callback owns the window.
-            unsafe { MessageBoxW(Some(hwnd), text, w!("Context Actions"), MB_OK) };
-        }
-        3 => {
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
-        4 => toggle_startup(hwnd, startup),
-        5 => {
-            save_preferences(DEFAULTS);
-            ENABLED.store(true, Relaxed);
-            if startup {
-                toggle_startup(hwnd, true);
-            }
-        }
-        value @ 10..=14 => Preference::Theme.set(value - 10),
-        value @ 20..=22 => Preference::Language.set(value - 20),
-        value @ 30..=31 => Preference::Layout.set(value - 30),
-        value @ 40..=42 => Preference::Content.set(value - 40),
-        value @ 50..=53 => Preference::Size.set(value - 50),
-        value @ 60..=63 => Preference::Search.set(value - 60),
-        value @ 70..=73 => Preference::Translation.set(value - 70),
-        value @ 100..=107 => save_preferences(PREFERENCES.load(Relaxed) ^ (1 << (value - 100))),
-        value @ 200..=227 => Preference::Transform.set(value - 200),
-        _ => {}
+pub(super) fn restore_defaults(hwnd: HWND) {
+    save_preferences(DEFAULTS);
+    ENABLED.store(true, Relaxed);
+    if has_startup_entry() {
+        toggle_startup(hwnd, true);
     }
+}
+
+pub(super) fn toggle_visibility(index: usize) {
+    save_preferences(PREFERENCES.load(Relaxed) ^ (1 << index));
 }
 
 const SETTINGS_KEY: PCWSTR = w!(r"Software\Vellium\Context Actions Native");
 const STARTUP_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const STARTUP_NAME: PCWSTR = w!("Context Actions Native");
-
-fn checked(value: bool) -> MENU_ITEM_FLAGS {
-    if value { MF_CHECKED } else { MF_ENABLED }
-}
 
 pub(super) fn load_settings() {
     if let Some(value) = read_dword(SETTINGS_KEY, w!("Preferences")) {
@@ -458,7 +324,7 @@ fn save_preferences(value: u32) {
     }
 }
 
-fn has_startup_entry() -> bool {
+pub(super) fn has_startup_entry() -> bool {
     let mut bytes = 0;
     // SAFETY: Only the size of this app's startup value is queried.
     (unsafe {
@@ -474,7 +340,7 @@ fn has_startup_entry() -> bool {
     }) == ERROR_SUCCESS
 }
 
-fn toggle_startup(hwnd: HWND, enabled: bool) {
+pub(super) fn toggle_startup(hwnd: HWND, enabled: bool) {
     use std::os::windows::ffi::OsStrExt;
     // SAFETY: Only this application's per-user value is touched, on a menu click.
     let success = unsafe {
@@ -516,7 +382,7 @@ fn toggle_startup(hwnd: HWND, enabled: bool) {
     }
 }
 
-pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection) {
+pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, selected: Option<usize>) {
     let Some(menu) = Menu::new() else { return };
     let Ok(text) = String::from_utf16(&selection.text) else {
         return;
@@ -542,24 +408,7 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection) {
             }
         }
         3 => {
-            menu.item(
-                0,
-                if selection.editable {
-                    ("Dönüştür ve yerleştir / kopyala", "Replace or copy result")
-                } else {
-                    ("Sonucu kopyala", "Copy result")
-                },
-                MF_DISABLED | MF_GRAYED,
-            );
-            for (index, (_, turkish, english)) in text::TRANSFORMS.iter().enumerate() {
-                menu.item(index + 1, (turkish, english), MF_ENABLED);
-            }
-            let assigned = Preference::Transform.get();
-            let choice = if assigned == 0 {
-                menu.choose(hwnd)
-            } else {
-                assigned
-            };
+            let choice = selected.unwrap_or_else(|| Preference::Transform.get());
             if let Some(&(operation, _, _)) =
                 choice.checked_sub(1).and_then(|i| text::TRANSFORMS.get(i))
                 && let Some(result) = text::transform(operation, &text, tr())
@@ -593,34 +442,7 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection) {
             }
         }
         4 => {
-            let counts = if tr() {
-                format!(
-                    "{} kelime · {} karakter · {} satır",
-                    text.split_whitespace().count(),
-                    text.chars().count(),
-                    text.lines().count()
-                )
-            } else {
-                format!(
-                    "{} words · {} characters · {} lines",
-                    text.split_whitespace().count(),
-                    text.chars().count(),
-                    text.lines().count()
-                )
-            };
-            menu.item(0, (&counts, &counts), MF_DISABLED | MF_GRAYED);
-            if visible(5) {
-                menu.item(3, ("Çevir (internet)", "Translate (online)"), MF_ENABLED);
-            }
-            menu.item(
-                2,
-                ("Düz metin olarak kopyala", "Copy plain text"),
-                MF_ENABLED,
-            );
-            if safe_link(&text).is_some() {
-                menu.item(1, ("Bağlantıyı aç", "Open link"), MF_ENABLED);
-            }
-            match menu.choose(hwnd) {
+            match selected.unwrap_or(0) {
                 1 => {
                     if let Some(link) = safe_link(&text) {
                         open_browser(hwnd, link);
@@ -641,6 +463,54 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection) {
         }
         _ => {}
     }
+}
+
+pub(super) fn panel_items(kind: usize, selection: &Selection) -> Vec<(usize, String)> {
+    if kind == 3 && Preference::Transform.get() == 0 {
+        let turkish = tr();
+        return text::TRANSFORMS
+            .iter()
+            .enumerate()
+            .map(|(index, &(_, tr, en))| (index + 1, if turkish { tr } else { en }.into()))
+            .collect();
+    }
+    if kind != 4 {
+        return Vec::new();
+    }
+    let text = String::from_utf16_lossy(&selection.text);
+    let label = |tr_text: &str, en_text: &str| {
+        if tr() {
+            tr_text.to_owned()
+        } else {
+            en_text.to_owned()
+        }
+    };
+    let stats = if tr() {
+        format!(
+            "{} kelime · {} karakter · {} satır",
+            text.split_whitespace().count(),
+            text.chars().count(),
+            text.lines().count()
+        )
+    } else {
+        format!(
+            "{} words · {} characters · {} lines",
+            text.split_whitespace().count(),
+            text.chars().count(),
+            text.lines().count()
+        )
+    };
+    let mut items = vec![
+        (0, stats),
+        (2, label("Düz metin olarak kopyala", "Copy plain text")),
+    ];
+    if safe_link(&text).is_some() {
+        items.push((1, label("Bağlantıyı aç", "Open link")));
+    }
+    if visible(5) {
+        items.push((3, label("Çevir (internet)", "Translate (online)")));
+    }
+    items
 }
 
 fn safe_link(text: &str) -> Option<&str> {
@@ -676,6 +546,12 @@ fn open_browser(hwnd: HWND, url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_loads_the_embedded_tray_icon() {
+        assert!(tray_icon().is_some());
+        release_icon();
+    }
 
     #[test]
     fn theme_migration_preserves_legacy_preferences_and_defaults_to_glass() {

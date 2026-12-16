@@ -46,6 +46,7 @@ pub(super) struct Glass {
     _graphics: CompositionGraphicsDevice,
     foreground: SpriteVisual,
     format: IDWriteTextFormat,
+    menu_format: IDWriteTextFormat,
     dimensions: (i32, i32),
 }
 
@@ -112,6 +113,17 @@ impl Glass {
             )?;
             format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let menu_format = write.CreateTextFormat(
+                w!("Segoe UI Variable"),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.0,
+                w!(""),
+            )?;
+            menu_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            menu_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let on = 1_i32;
             DwmSetWindowAttribute(
                 hwnd,
@@ -160,6 +172,7 @@ impl Glass {
                 _graphics: graphics,
                 foreground,
                 format,
+                menu_format,
                 dimensions: (1, 1),
             })
         }
@@ -205,12 +218,12 @@ impl Glass {
             self.foreground.SetSize(size)?;
             self.geometry.SetSize(size)?;
             self.geometry.SetCornerRadius(Vector2 {
-                X: if toolbar.is_wheel() {
+                X: if toolbar.is_wheel() && toolbar.panel.is_none() {
                     width as f32 / 2.0
                 } else {
                     14.0 * scale
                 },
-                Y: if toolbar.is_wheel() {
+                Y: if toolbar.is_wheel() && toolbar.panel.is_none() {
                     height as f32 / 2.0
                 } else {
                     14.0 * scale
@@ -297,6 +310,35 @@ impl Glass {
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
+            }
+            for (row, label, left, top, width, enabled) in toolbar.panel_rows() {
+                let (left, top, right) = (left as f32, top as f32, (left + width) as f32);
+                let bottom = top + super::ROW_HEIGHT as f32;
+                if toolbar
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.hover == Some(row))
+                {
+                    brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.16));
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(left, top, right, bottom),
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        },
+                        &brush,
+                    );
+                }
+                brush.SetColor(&rgba(0.97, 0.98, 1.0, if enabled { 1.0 } else { 0.58 }));
+                let label: Vec<_> = label.encode_utf16().collect();
+                dc.DrawText(
+                    &label,
+                    &self.menu_format,
+                    &rect(left + 9.0, top, right - 8.0, bottom),
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
             }
         }
         Ok(())

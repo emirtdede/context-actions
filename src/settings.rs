@@ -1,0 +1,465 @@
+//! The notification-area icon opens one native settings window.
+use super::{
+    menu::{self, Preference},
+    text,
+    toolbar::ACTIONS,
+};
+use std::cell::Cell;
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::{PCWSTR, w},
+};
+
+thread_local! {
+    static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
+}
+
+type Label = (&'static str, &'static str);
+const FIELDS: &[(Preference, Label, &[Label])] = &[
+    (
+        Preference::Theme,
+        ("Tema", "Theme"),
+        &[
+            ("Windows Cam", "Windows Glass"),
+            ("Siyah", "Black"),
+            ("Beyaz", "White"),
+            ("Mica", "Mica"),
+            ("Acrylic", "Acrylic"),
+        ],
+    ),
+    (
+        Preference::Language,
+        ("Dil", "Language"),
+        &[
+            ("Sistem", "System"),
+            ("Türkçe", "Turkish"),
+            ("İngilizce", "English"),
+        ],
+    ),
+    (
+        Preference::Layout,
+        ("Düzen", "Layout"),
+        &[("Yatay", "Horizontal"), ("Yuvarlak", "Radial")],
+    ),
+    (
+        Preference::Content,
+        ("Düğme içeriği", "Button content"),
+        &[
+            ("İkon ve yazı", "Icon and label"),
+            ("Yalnızca ikon", "Icon only"),
+            ("Yalnızca yazı", "Label only"),
+        ],
+    ),
+    (
+        Preference::Size,
+        ("Boyut", "Size"),
+        &[
+            ("Normal", "Normal"),
+            ("Küçük", "Small"),
+            ("Büyük", "Large"),
+            ("Çok büyük", "Extra large"),
+        ],
+    ),
+    (
+        Preference::Search,
+        ("Arama motoru", "Search engine"),
+        &[
+            ("Google", "Google"),
+            ("Bing", "Bing"),
+            ("DuckDuckGo", "DuckDuckGo"),
+            ("Her seferinde sor", "Ask every time"),
+        ],
+    ),
+    (
+        Preference::Translation,
+        ("Çeviri servisi ve dil", "Translation service and language"),
+        &[
+            ("Google Çeviri → Türkçe", "Google Translate → Turkish"),
+            ("Google Çeviri → İngilizce", "Google Translate → English"),
+            ("DeepL → Türkçe", "DeepL → Turkish"),
+            ("DeepL → İngilizce", "DeepL → English"),
+        ],
+    ),
+    (
+        Preference::Transform,
+        ("Dönüştür düğmesi", "Transform button"),
+        &[("Menüyü aç", "Open menu")],
+    ),
+];
+
+fn localized(label: Label) -> &'static str {
+    if menu::tr() { label.0 } else { label.1 }
+}
+
+pub(super) fn open(owner: HWND) -> windows::core::Result<()> {
+    // SAFETY: All HWNDs and class resources belong to the application's UI thread.
+    unsafe {
+        let existing = WINDOW.with(Cell::get);
+        if !existing.is_invalid() {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = SetForegroundWindow(existing);
+            return Ok(());
+        }
+        OWNER.with(|slot| slot.set(owner));
+        let module = HINSTANCE(GetModuleHandleW(None)?.0);
+        let class = w!("ContextActionsNativeSettings");
+        let definition = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: module,
+            lpszClassName: class,
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: menu::tray_icon().unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&definition);
+        let title = menu::wide(localized((
+            "Context Actions · Ayarlar",
+            "Context Actions · Settings",
+        )));
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let rect = settings_rect(style);
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            class,
+            PCWSTR(title.as_ptr()),
+            style,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            None,
+            None,
+            Some(module),
+            None,
+        )?;
+        if let Err(error) = populate(hwnd) {
+            let _ = DestroyWindow(hwnd);
+            return Err(error);
+        }
+        WINDOW.with(|slot| slot.set(hwnd));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        Ok(())
+    }
+}
+
+fn settings_rect(style: WINDOW_STYLE) -> RECT {
+    // SAFETY: Read the work area and DPI for the monitor containing the tray click.
+    unsafe {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let mut dpi = 96;
+        let mut vertical = 96;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
+        let work = info.rcWork;
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: 620 * dpi as i32 / 96,
+            bottom: 410 * dpi as i32 / 96,
+        };
+        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WS_EX_CONTROLPARENT, dpi);
+        let width = (frame.right - frame.left).min((work.right - work.left).max(500));
+        let height = (frame.bottom - frame.top).min((work.bottom - work.top).max(360));
+        let x = work.left + ((work.right - work.left - width) / 2).max(0);
+        let y = work.top + ((work.bottom - work.top - height) / 2).max(0);
+        RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        }
+    }
+}
+
+fn populate(hwnd: HWND) -> windows::core::Result<()> {
+    // SAFETY: Native controls receive valid parent handles and synchronously copied labels.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let mut bounds = RECT::default();
+        GetClientRect(hwnd, &mut bounds)?;
+        let scale = (dpi as f64 / 96.0)
+            .min(bounds.right as f64 / 620.0)
+            .min(bounds.bottom as f64 / 410.0);
+        let px = |value: i32| (f64::from(value) * scale).round() as i32;
+        let font = CreateFontW(
+            -px(14).max(8),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI Variable"),
+        );
+        FONT.with(|slot| slot.set(font));
+        let control =
+            |class, label: &str, id: usize, style: WINDOW_STYLE, rect: (i32, i32, i32, i32)| {
+                let title = menu::wide(label);
+                let (x, y, w, h) = rect;
+                let child = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    PCWSTR(title.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | style,
+                    px(x),
+                    px(y),
+                    px(w),
+                    px(h),
+                    Some(hwnd),
+                    Some(HMENU(id as _)),
+                    None,
+                    None,
+                )?;
+                SendMessageW(
+                    child,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                Ok::<HWND, windows::core::Error>(child)
+            };
+        control(
+            w!("STATIC"),
+            localized((
+                "Değişiklikler otomatik kaydedilir.",
+                "Changes are saved automatically.",
+            )),
+            0,
+            WINDOW_STYLE(0),
+            (24, 16, 570, 22),
+        )?;
+        for (index, &(pref, label, choices)) in FIELDS.iter().enumerate() {
+            let x = 24 + 294 * (index % 2) as i32;
+            let y = 46 + 54 * (index / 2) as i32;
+            control(
+                w!("STATIC"),
+                localized(label),
+                0,
+                WINDOW_STYLE(0),
+                (x, y, 278, 19),
+            )?;
+            let list = control(
+                w!("COMBOBOX"),
+                "",
+                100 + index,
+                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+                (x, y + 20, 278, 280),
+            )?;
+            let options = choices.iter().copied().chain(
+                (index == FIELDS.len() - 1)
+                    .then_some(text::TRANSFORMS)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(_, tr, en)| (tr, en)),
+            );
+            for option in options {
+                let text = menu::wide(localized(option));
+                SendMessageW(
+                    list,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(text.as_ptr() as isize)),
+                );
+            }
+            SendMessageW(list, CB_SETCURSEL, Some(WPARAM(pref.get())), None);
+        }
+        control(
+            w!("STATIC"),
+            localized(("Görünen işlemler", "Visible actions")),
+            0,
+            WINDOW_STYLE(0),
+            (24, 268, 275, 20),
+        )?;
+        let check = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
+        for (index, action) in ACTIONS.into_iter().enumerate() {
+            let x = 24 + 147 * (index % 4) as i32;
+            let y = 292 + 23 * (index / 4) as i32;
+            let item = control(
+                w!("BUTTON"),
+                action.label(menu::tr(), false),
+                200 + index,
+                check,
+                (x, y, 139, 21),
+            )?;
+            set_check(item, menu::visible(index));
+        }
+        let enabled = control(
+            w!("BUTTON"),
+            localized(("Etkin", "Enabled")),
+            1,
+            check,
+            (24, 342, 126, 22),
+        )?;
+        set_check(
+            enabled,
+            menu::ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let startup = control(
+            w!("BUTTON"),
+            localized(("Windows ile başlat", "Start with Windows")),
+            2,
+            check,
+            (157, 342, 250, 22),
+        )?;
+        set_check(startup, menu::has_startup_entry());
+        control(
+            w!("BUTTON"),
+            localized(("Varsayılanları yükle", "Restore defaults")),
+            3,
+            WS_TABSTOP,
+            (24, 374, 172, 26),
+        )?;
+        control(
+            w!("BUTTON"),
+            localized(("Hakkında", "About")),
+            4,
+            WS_TABSTOP,
+            (394, 374, 96, 26),
+        )?;
+        control(
+            w!("BUTTON"),
+            localized(("Uygulamadan çık", "Exit app")),
+            5,
+            WS_TABSTOP,
+            (498, 374, 98, 26),
+        )?;
+    }
+    Ok(())
+}
+
+unsafe fn set_check(hwnd: HWND, checked: bool) {
+    // SAFETY: hwnd is a native check box on the current UI thread.
+    unsafe { SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(usize::from(checked))), None) };
+}
+
+fn rebuild(hwnd: HWND) {
+    // SAFETY: Enumerate and destroy only this owned window's controls, replacing their font.
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(destroy_child), LPARAM(0));
+        release_font();
+        let title = menu::wide(localized((
+            "Context Actions · Ayarlar",
+            "Context Actions · Settings",
+        )));
+        let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+        let _ = populate(hwnd);
+    }
+}
+
+extern "system" fn destroy_child(hwnd: HWND, _: LPARAM) -> windows::core::BOOL {
+    // SAFETY: EnumChildWindows supplies a child HWND of the settings window.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    true.into()
+}
+
+fn release_font() {
+    let font = FONT.with(|slot| slot.replace(HFONT::default()));
+    if !font.is_invalid() {
+        // SAFETY: All child controls have been destroyed before their owned font is released.
+        let _ = unsafe { DeleteObject(font.into()) };
+    }
+}
+
+pub(super) fn dispatch(message: &mut MSG) -> bool {
+    let hwnd = WINDOW.with(Cell::get);
+    // SAFETY: The settings HWND and the message are owned by the current message loop.
+    !hwnd.is_invalid() && unsafe { IsDialogMessageW(hwnd, message).as_bool() }
+}
+
+extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: This procedure handles messages only for our settings HWND.
+    unsafe {
+        match message {
+            WM_COMMAND => {
+                let id = wp.0 & 0xffff;
+                let notification = wp.0 >> 16;
+                if notification == CBN_SELCHANGE as usize
+                    && let Some(&(pref, _, _)) = id.checked_sub(100).and_then(|id| FIELDS.get(id))
+                {
+                    let selected = SendMessageW(HWND(lp.0 as _), CB_GETCURSEL, None, None).0;
+                    if selected >= 0 {
+                        pref.set(selected as usize);
+                        if id == 101 {
+                            rebuild(hwnd);
+                        }
+                    }
+                } else if notification == BN_CLICKED as usize {
+                    match id {
+                        1 => {
+                            menu::ENABLED.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        2 => {
+                            menu::toggle_startup(hwnd, menu::has_startup_entry());
+                            set_check(HWND(lp.0 as _), menu::has_startup_entry());
+                        }
+                        3 => {
+                            menu::restore_defaults(hwnd);
+                            rebuild(hwnd);
+                        }
+                        4 => {
+                            MessageBoxW(
+                                Some(hwnd),
+                                w!("Context Actions 1.0.0\nVellium Teknoloji A.Ş."),
+                                w!("Context Actions"),
+                                MB_OK,
+                            );
+                        }
+                        5 => OWNER.with(|owner| {
+                            let _ = PostMessageW(Some(owner.get()), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }),
+                        200..=207 => {
+                            menu::toggle_visibility(id - 200);
+                            set_check(HWND(lp.0 as _), menu::visible(id - 200));
+                        }
+                        _ => {}
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let bounds = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                rebuild(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let _ = EnumChildWindows(Some(hwnd), Some(destroy_child), LPARAM(0));
+                release_font();
+                WINDOW.with(|slot| slot.set(HWND::default()));
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wp, lp),
+        }
+    }
+}

@@ -25,6 +25,47 @@ use windows::{
 const CONFIRM: Duration = Duration::from_millis(1050);
 const VISIBLE: Duration = Duration::from_secs(5);
 const IDLE_TIMER: usize = 1;
+const ROW_HEIGHT: i32 = 30;
+const ROWS_PER_PAGE: usize = 7;
+pub(super) const PANEL_DISMISS: u32 = WM_APP + 7;
+pub(super) const PANEL_CHOICE: u32 = WM_APP + 8;
+
+thread_local! {
+    static PANEL_OWNER: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelHit {
+    Item(usize),
+    Previous,
+    Next,
+}
+
+struct Panel {
+    kind: usize,
+    items: Vec<(usize, String)>,
+    page: usize,
+    page_size: usize,
+    hover: Option<PanelHit>,
+    pressed: Option<PanelHit>,
+    original: RECT,
+    toolbar_y: i32,
+    list_y: i32,
+    width: i32,
+}
+
+pub(super) fn dismiss_panel_outside(point: POINT) {
+    PANEL_OWNER.with(|owner| {
+        if let Some(hwnd) = owner.get() {
+            // SAFETY: Inspect the HWND under the click and post a request to our UI thread.
+            unsafe {
+                if WindowFromPoint(point) != hwnd {
+                    let _ = PostMessageW(Some(hwnd), PANEL_DISMISS, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+}
 pub(super) const ACTIONS: [Action; 8] = [
     Action::Cut,
     Action::Copy,
@@ -89,6 +130,7 @@ pub(super) struct Surface {
     radial: bool,
     content: usize,
     light: bool,
+    panel: Option<Panel>,
 }
 
 impl Surface {
@@ -109,7 +151,189 @@ impl Surface {
             radial: false,
             content: 0,
             light: false,
+            panel: None,
         }
+    }
+
+    pub(super) fn open_panel(&mut self, hwnd: HWND, kind: usize) -> bool {
+        let Some(selection) = self.selection.as_ref() else {
+            return false;
+        };
+        let items = menu::panel_items(kind, selection);
+        if items.is_empty() {
+            return false;
+        }
+        if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+            self.close_panel(hwnd);
+            return true;
+        }
+        self.close_panel(hwnd);
+        // SAFETY: All geometry queries and changes apply to the owned toolbar HWND.
+        unsafe {
+            let mut original = RECT::default();
+            if GetWindowRect(hwnd, &mut original).is_err() {
+                return false;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return false;
+            }
+            let (w, h) = self.logical_size();
+            let width = w.max(282);
+            let work = info.rcWork;
+            let logical_height = (work.bottom - work.top) * 96 / self.dpi;
+            let available_rows = ((logical_height - h - 16) / ROW_HEIGHT).max(0) as usize;
+            let paged = items.len() > available_rows.min(ROWS_PER_PAGE);
+            let page_size = if paged {
+                available_rows.saturating_sub(1)
+            } else {
+                available_rows
+            }
+            .min(ROWS_PER_PAGE);
+            if page_size == 0 {
+                return false;
+            }
+            let rows = items.len().min(page_size) as i32;
+            let list_height = 16 + rows * ROW_HEIGHT + if paged { ROW_HEIGHT } else { 0 };
+            let pixel_width = self.px(width);
+            let pixel_height = self.px(h + list_height);
+            if pixel_width > work.right - work.left || pixel_height > work.bottom - work.top {
+                return false;
+            }
+            let below = original.top + pixel_height <= work.bottom;
+            let toolbar_y = if below { 0 } else { list_height };
+            let list_y = if below { h } else { 0 };
+            let x = original.left.clamp(work.left, work.right - pixel_width);
+            let y = (original.top - self.px(toolbar_y)).clamp(work.top, work.bottom - pixel_height);
+            self.panel = Some(Panel {
+                kind,
+                items,
+                page: 0,
+                page_size,
+                hover: None,
+                pressed: None,
+                original,
+                toolbar_y,
+                list_y,
+                width,
+            });
+            PANEL_OWNER.with(|owner| owner.set(Some(hwnd)));
+            SetWindowRgn(hwnd, None, false);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                pixel_width,
+                pixel_height,
+                SWP_NOACTIVATE,
+            );
+            self.redraw(hwnd);
+        }
+        true
+    }
+
+    pub(super) fn dismiss(&mut self, hwnd: HWND) {
+        self.hide(hwnd);
+    }
+
+    fn close_panel(&mut self, hwnd: HWND) {
+        let Some(panel) = self.panel.take() else {
+            return;
+        };
+        PANEL_OWNER.with(|owner| owner.set(None));
+        let bounds = panel.original;
+        // SAFETY: Restore the owned toolbar's size and, where applicable, circular shape.
+        unsafe {
+            let width = bounds.right - bounds.left;
+            let height = bounds.bottom - bounds.top;
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                bounds.left,
+                bounds.top,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            );
+            if self.is_wheel() {
+                let region = CreateEllipticRgn(0, 0, width + 1, height + 1);
+                if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), false) == 0 {
+                    let _ = DeleteObject(region.into());
+                }
+            }
+        }
+        self.deadline = Some(Instant::now() + VISIBLE);
+        self.redraw(hwnd);
+    }
+
+    fn panel_rows(&self) -> impl Iterator<Item = (PanelHit, &str, i32, i32, i32, bool)> + '_ {
+        self.panel.iter().flat_map(|panel| {
+            let start = panel.page * panel.page_size;
+            let rows = panel
+                .items
+                .iter()
+                .skip(start)
+                .take(panel.page_size)
+                .enumerate()
+                .map(move |(index, (id, name))| {
+                    (
+                        PanelHit::Item(index + start),
+                        name.as_str(),
+                        8,
+                        panel.list_y + 8 + index as i32 * ROW_HEIGHT,
+                        panel.width - 16,
+                        *id != 0,
+                    )
+                });
+            let footer = panel.list_y + 8 + panel.page_size as i32 * ROW_HEIGHT;
+            let previous = if menu::tr() {
+                "‹ Önceki"
+            } else {
+                "‹ Previous"
+            };
+            let next = if menu::tr() {
+                "Sonraki ›"
+            } else {
+                "Next ›"
+            };
+            rows.chain(
+                [
+                    (
+                        PanelHit::Previous,
+                        previous,
+                        8,
+                        footer,
+                        panel.width / 2 - 8,
+                        panel.page > 0,
+                    ),
+                    (
+                        PanelHit::Next,
+                        next,
+                        panel.width / 2,
+                        footer,
+                        panel.width / 2 - 8,
+                        start + panel.page_size < panel.items.len(),
+                    ),
+                ]
+                .into_iter()
+                .filter(|row| row.5),
+            )
+        })
+    }
+
+    fn panel_hit(&self, x: i32, y: i32) -> Option<PanelHit> {
+        self.panel_rows()
+            .find_map(|(hit, _, left, top, width, enabled)| {
+                (enabled
+                    && (self.px(left)..self.px(left + width)).contains(&x)
+                    && (self.px(top)..self.px(top + ROW_HEIGHT)).contains(&y))
+                .then_some(hit)
+            })
     }
 
     pub(super) fn take_for_menu(&mut self, hwnd: HWND) -> Option<Selection> {
@@ -123,6 +347,9 @@ impl Surface {
         unsafe {
             if !menu::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
                 self.hide(hwnd);
+                return;
+            }
+            if self.panel.is_some() {
                 return;
             }
             let Some(selection) = selection.filter(|item| {
@@ -260,7 +487,7 @@ impl Surface {
             .selection
             .as_ref()
             .is_none_or(|item| item.source != foreground)
-            || self.deadline.is_some_and(|deadline| now >= deadline)
+            || (self.panel.is_none() && self.deadline.is_some_and(|deadline| now >= deadline))
         {
             self.hide(hwnd);
         } else if self.expire_confirmation(now) {
@@ -273,11 +500,17 @@ impl Surface {
         let x = (position.0 as u16) as i16 as i32;
         let y = ((position.0 >> 16) as u16) as i16 as i32;
         let hit = self.hit(x, y);
+        let panel_hit = self.panel_hit(x, y);
         // SAFETY: Input messages and mouse tracking belong to the live toolbar window.
         unsafe {
             match message {
                 WM_MOUSEMOVE => {
-                    if self.hover != hit {
+                    let changed = self.panel.as_mut().is_some_and(|panel| {
+                        let changed = panel.hover != panel_hit;
+                        panel.hover = panel_hit;
+                        changed
+                    });
+                    if self.hover != hit || changed {
                         self.hover = hit;
                         self.redraw(hwnd);
                     }
@@ -292,14 +525,50 @@ impl Surface {
                 WM_MOUSELEAVE => {
                     self.hover = None;
                     self.pressed = None;
+                    if let Some(panel) = self.panel.as_mut() {
+                        panel.hover = None;
+                        panel.pressed = None;
+                    }
                     self.redraw(hwnd);
                 }
-                WM_LBUTTONDOWN => self.pressed = hit,
+                WM_LBUTTONDOWN => {
+                    self.pressed = hit;
+                    if let Some(panel) = self.panel.as_mut() {
+                        panel.pressed = panel_hit;
+                    }
+                }
                 WM_LBUTTONUP => {
+                    if let Some(panel) = self.panel.as_mut()
+                        && let Some(row) =
+                            panel.pressed.take().filter(|row| Some(*row) == panel_hit)
+                    {
+                        match row {
+                            PanelHit::Item(index) => {
+                                let _ = PostMessageW(
+                                    Some(hwnd),
+                                    PANEL_CHOICE,
+                                    WPARAM(panel.kind),
+                                    LPARAM(panel.items[index].0 as isize),
+                                );
+                            }
+                            PanelHit::Previous => {
+                                panel.page -= 1;
+                                panel.hover = None;
+                                self.redraw(hwnd);
+                            }
+                            PanelHit::Next => {
+                                panel.page += 1;
+                                panel.hover = None;
+                                self.redraw(hwnd);
+                            }
+                        }
+                        return;
+                    }
                     if let Some(action) = self.pressed.take()
                         && Some(action) == hit
                         && let Some(item) = self.selection.as_ref()
-                        && self.deadline.is_some_and(|end| Instant::now() < end)
+                        && (self.panel.is_some()
+                            || self.deadline.is_some_and(|end| Instant::now() < end))
                         && GetForegroundWindow().0 as isize == item.source
                     {
                         if action == Action::Copy {
@@ -548,6 +817,56 @@ impl Surface {
                     );
                 }
             }
+            for (row, label, left, top, width, enabled) in self.panel_rows() {
+                let mut bounds = RECT {
+                    left: self.px(left),
+                    top: self.px(top),
+                    right: self.px(left + width),
+                    bottom: self.px(top + ROW_HEIGHT),
+                };
+                if self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.hover == Some(row))
+                {
+                    let _ = SetDCBrushColor(
+                        dc,
+                        if light {
+                            rgb(225, 231, 241)
+                        } else {
+                            rgb(52, 58, 70)
+                        },
+                    );
+                    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                    let _ = RoundRect(
+                        dc,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right,
+                        bounds.bottom,
+                        self.px(12),
+                        self.px(12),
+                    );
+                    let _ = SelectObject(dc, old_pen);
+                }
+                let _ = SetTextColor(
+                    dc,
+                    if enabled {
+                        text_color
+                    } else {
+                        rgb(135, 139, 150)
+                    },
+                );
+                let mut label: Vec<_> = label.encode_utf16().collect();
+                bounds.left += self.px(9);
+                bounds.right -= self.px(8);
+                DrawTextW(
+                    dc,
+                    &mut label,
+                    &mut bounds,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
             let _ = SelectObject(dc, old_font);
             let _ = SelectObject(dc, old_brush);
             let _ = DeleteObject(font.into());
@@ -589,7 +908,10 @@ impl Surface {
 
     fn cell(&self, index: usize) -> (i32, i32) {
         if !self.is_wheel() {
-            return (8 + 76 * index as i32, 0);
+            return (
+                8 + 76 * index as i32,
+                self.panel.as_ref().map_or(0, |p| p.toolbar_y),
+            );
         }
         let angle = std::f64::consts::TAU * index as f64 / self.actions.len() as f64;
         let radius = self.wheel_radius();
@@ -597,7 +919,8 @@ impl Surface {
         let (sin, cos) = angle.sin_cos();
         (
             center + (sin * f64::from(radius)).round() as i32 - 38,
-            center - (cos * f64::from(radius)).round() as i32 - 32,
+            center - (cos * f64::from(radius)).round() as i32 - 32
+                + self.panel.as_ref().map_or(0, |p| p.toolbar_y),
         )
     }
 
@@ -621,6 +944,7 @@ impl Surface {
 
     fn hide(&mut self, hwnd: HWND) {
         self.selection = None;
+        self.close_panel(hwnd);
         self.deadline = None;
         self.copied_until = None;
         // SAFETY: The timer and window are owned by this UI thread.
@@ -799,6 +1123,31 @@ fn dispatch_input(inputs: &[INPUT], source: isize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_panel_preserves_toolbar_hit_targets_and_pages_choices() {
+        let mut surface = Surface::new();
+        surface.actions = vec![Action::Copy, Action::Transform];
+        surface.enabled = surface.actions.clone();
+        surface.panel = Some(Panel {
+            kind: 3,
+            items: (1..=10).map(|id| (id, id.to_string())).collect(),
+            page: 0,
+            page_size: 7,
+            hover: None,
+            pressed: None,
+            original: RECT::default(),
+            toolbar_y: 0,
+            list_y: 64,
+            width: 282,
+        });
+        assert!(surface.hit(110, 20) == Some(Action::Transform));
+        assert!(surface.panel_hit(15, 75) == Some(PanelHit::Item(0)));
+        assert!(surface.panel_hit(180, 286) == Some(PanelHit::Next));
+        surface.panel.as_mut().unwrap().page = 1;
+        assert!(surface.panel_hit(15, 75) == Some(PanelHit::Item(7)));
+        assert!(surface.panel_hit(180, 286).is_none());
+    }
 
     #[test]
     fn copy_confirmation_expires_before_the_toolbar() {
