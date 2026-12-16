@@ -19,8 +19,9 @@ use windows::{
             Controls::WM_MOUSELEAVE,
             HiDpi::*,
             Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-                VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+                GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT,
+                VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -598,9 +599,23 @@ pub(super) fn open(owner: HWND) {
         };
         RegisterClassExW(&definition);
 
-        let dpi = GetDpiForWindow(owner).max(96);
+        let visible_owner = !owner.is_invalid() && IsWindowVisible(owner).as_bool();
+        let monitor = if visible_owner {
+            MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut dpi = 96_u32;
+        let mut dpi_y = 96_u32;
+        if visible_owner {
+            dpi = GetDpiForWindow(owner).max(96);
+        } else {
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+            dpi = dpi.max(96);
+        }
         let scale = dpi as f32 / 96.0;
-        let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
         let mut mon_info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -626,12 +641,21 @@ pub(super) fn open(owner: HWND) {
         let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi);
         let win_w = frame.right - frame.left;
         let win_h = frame.bottom - frame.top;
-        let mut owner_rc = RECT::default();
-        let _ = GetWindowRect(owner, &mut owner_rc);
-        let x = (owner_rc.left + ((owner_rc.right - owner_rc.left - win_w) / 2))
-            .clamp(work.left, (work.right - win_w).max(work.left));
-        let y = (owner_rc.top + ((owner_rc.bottom - owner_rc.top - win_h) / 2))
-            .clamp(work.top, (work.bottom - win_h).max(work.top));
+        let (x, y) = if visible_owner {
+            let mut owner_rc = RECT::default();
+            let _ = GetWindowRect(owner, &mut owner_rc);
+            (
+                (owner_rc.left + ((owner_rc.right - owner_rc.left - win_w) / 2))
+                    .clamp(work.left, (work.right - win_w).max(work.left)),
+                (owner_rc.top + ((owner_rc.bottom - owner_rc.top - win_h) / 2))
+                    .clamp(work.top, (work.bottom - win_h).max(work.top)),
+            )
+        } else {
+            (
+                work.left + ((work.right - work.left - win_w) / 2).max(0),
+                work.top + ((work.bottom - work.top - win_h) / 2).max(0),
+            )
+        };
         let title = menu::wide(window_title(menu::tr()));
 
         STATE.with(|cell| {
@@ -654,7 +678,7 @@ pub(super) fn open(owner: HWND) {
             y,
             win_w,
             win_h,
-            Some(owner),
+            visible_owner.then_some(owner),
             None,
             Some(module),
             None,
@@ -860,6 +884,66 @@ fn is_pointer_hit(hit: Option<Hit>) -> bool {
                 | Hit::License(_)
         )
     )
+}
+
+fn focusable_hits() -> Vec<Hit> {
+    let mut list = vec![Hit::SiteLink, Hit::GitHubLink];
+    if !menu::is_msix_packaged() {
+        list.push(Hit::SponsorLink);
+    }
+    list.push(Hit::CopySignature);
+    list.push(Hit::CompanySourceLink);
+    for i in 0..6 {
+        list.push(Hit::ContactEmail(i));
+        list.push(Hit::ContactCopy(i));
+    }
+    for i in 0..15 {
+        list.push(Hit::Legal(i));
+    }
+    for i in 0..8 {
+        list.push(Hit::Social(i));
+    }
+    for i in 0..5 {
+        list.push(Hit::MicrosoftRef(i));
+    }
+    for (i, lic) in LICENSES.iter().enumerate() {
+        if lic.url.is_some() {
+            list.push(Hit::License(i));
+        }
+    }
+    list
+}
+
+fn hit_rect(l: &Layout, hit: Hit) -> Option<LogicalRect> {
+    Some(match hit {
+        Hit::SiteLink => l.site_link,
+        Hit::GitHubLink => l.github_link,
+        Hit::SponsorLink => l.sponsor_link,
+        Hit::CopySignature => l.copy_sig,
+        Hit::CompanySourceLink => l.company_box,
+        Hit::ContactEmail(i) => *l.contact_emails.get(i)?,
+        Hit::ContactCopy(i) => *l.contact_copies.get(i)?,
+        Hit::Legal(i) => *l.legal_cards.get(i)?,
+        Hit::Social(i) => *l.social_cards.get(i)?,
+        Hit::MicrosoftRef(i) => *l.ms_rows.get(i)?,
+        Hit::License(i) => *l.license_cards.get(i)?,
+        Hit::ScrollThumb | Hit::ScrollTrack => return None,
+    })
+}
+
+fn scroll_hit_into_view(scroll: f32, viewport_h: f32, hit: Hit) -> f32 {
+    let layout = compute_layout();
+    let Some(r) = hit_rect(&layout, hit) else {
+        return scroll;
+    };
+    let margin = 24.0;
+    if r.top - margin < scroll {
+        clamp_scroll(r.top - margin, viewport_h)
+    } else if r.bottom + margin > scroll + viewport_h {
+        clamp_scroll(r.bottom + margin - viewport_h, viewport_h)
+    } else {
+        scroll
+    }
 }
 
 fn trigger_hit(hwnd: HWND, hit: Hit) {
@@ -1087,6 +1171,43 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 match key {
                     VK_ESCAPE => {
                         let _ = DestroyWindow(hwnd);
+                    }
+                    VK_TAB => {
+                        let backward = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                        let targets = focusable_hits();
+                        if !targets.is_empty() {
+                            STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                let next = match st
+                                    .hover
+                                    .and_then(|h| targets.iter().position(|&item| item == h))
+                                {
+                                    Some(idx) if backward => {
+                                        if idx == 0 {
+                                            targets.len() - 1
+                                        } else {
+                                            idx - 1
+                                        }
+                                    }
+                                    Some(idx) => (idx + 1) % targets.len(),
+                                    None if backward => targets.len() - 1,
+                                    None => 0,
+                                };
+                                let hit = targets[next];
+                                st.hover = Some(hit);
+                                st.scroll = scroll_hit_into_view(st.scroll, st.viewport_h, hit);
+                            });
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    VK_RETURN | VK_SPACE => {
+                        let active = STATE.with(|s| s.borrow().hover);
+                        if let Some(hit) = active
+                            && is_pointer_hit(Some(hit))
+                        {
+                            trigger_hit(hwnd, hit);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                     }
                     VK_DOWN => {
                         STATE.with(|s| {

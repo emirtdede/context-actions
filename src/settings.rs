@@ -24,7 +24,9 @@ use windows::{
                 MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, SetWindowTheme, WM_MOUSELEAVE,
             },
             HiDpi::*,
-            Input::KeyboardAndMouse::{GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{
+                GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+            },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -617,10 +619,48 @@ fn release_font() {
     }
 }
 
+pub(super) fn close() {
+    let hwnd = WINDOW.with(Cell::get);
+    if !hwnd.is_invalid() {
+        // SAFETY: Closes only our owned settings window on the UI thread.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+pub(super) fn sync_enabled() {
+    let hwnd = WINDOW.with(Cell::get);
+    if !hwnd.is_invalid() {
+        // SAFETY: Updates only the owned Enabled checkbox inside our live settings window.
+        unsafe {
+            if let Ok(check) = GetDlgItem(Some(hwnd), 1) {
+                set_check(check, menu::is_enabled());
+                let _ = InvalidateRect(Some(check), None, false);
+            }
+        }
+    }
+}
+
 pub(super) fn dispatch(message: &mut MSG) -> bool {
     let hwnd = WINDOW.with(Cell::get);
+    if hwnd.is_invalid() {
+        return false;
+    }
     // SAFETY: The settings HWND and the message are owned by the current message loop.
-    !hwnd.is_invalid() && unsafe { IsDialogMessageW(hwnd, message).as_bool() }
+    unsafe {
+        if message.message == WM_KEYDOWN
+            && message.wParam.0 == VK_ESCAPE.0 as usize
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd).as_bool())
+        {
+            let focus = GetFocus();
+            let combo_dropped =
+                !focus.is_invalid() && SendMessageW(focus, CB_GETDROPPEDSTATE, None, None).0 != 0;
+            if !combo_dropped {
+                let _ = DestroyWindow(hwnd);
+                return true;
+            }
+        }
+        IsDialogMessageW(hwnd, message).as_bool()
+    }
 }
 
 const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
@@ -2562,6 +2602,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         };
                         pref.set(stored);
                         if id == 101 {
+                            OWNER.with(|owner| menu::refresh_tray_icon(owner.get()));
                             rebuild(hwnd);
                         } else {
                             invalidate_preview(hwnd);
@@ -2574,14 +2615,19 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 } else if notification == BN_CLICKED as usize {
                     match id {
                         1 => {
-                            menu::ENABLED.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                            OWNER.with(|owner| {
+                                menu::set_enabled(owner.get(), !menu::is_enabled());
+                            });
+                            set_check(HWND(lp.0 as _), menu::is_enabled());
                         }
                         2 => {
-                            menu::toggle_startup(hwnd, menu::has_startup_entry());
+                            OWNER.with(|owner| {
+                                menu::toggle_startup(owner.get(), menu::has_startup_entry());
+                            });
                             set_check(HWND(lp.0 as _), menu::has_startup_entry());
                         }
                         3 => {
-                            menu::restore_defaults(hwnd);
+                            OWNER.with(|owner| menu::restore_defaults(owner.get()));
                             rebuild(hwnd);
                         }
                         4 => {
@@ -2594,7 +2640,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             transform_picker::open(hwnd, TRANSFORM_CHANGED);
                         }
                         200..=207 => {
-                            menu::toggle_visibility(id - 200);
+                            let _ = menu::toggle_visibility(id - 200);
                             set_check(HWND(lp.0 as _), menu::visible(id - 200));
                             invalidate_preview(hwnd);
                         }

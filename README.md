@@ -86,7 +86,7 @@ The application is strictly local-first and offline by default. It contains no e
 - **Bilingual & accessible:** Full Turkish (`tr-TR`) and English (`en-US`) UI following Windows system language or manual preference, plus full Windows High Contrast fidelity.
 
 ### <img src="assets/icons/cpu.svg" width="20" height="20" align="absmiddle" alt="" /> 27 Local Text Transforms & Pure-Rust Setup Wizard
-- **27 offline Unicode transforms:** `UPPERCASE`, `lowercase`, `Title Case`, `Sentence case`, `Invert letter case`, `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `Train-Case`, `dot.case`, trim whitespace, collapse spaces, remove empty lines, join lines, sort A-Z / Z-A, deduplicate lines, number lines, reverse lines, URL encode/decode, HTML escape/unescape, Base64 encode/decode, and JSON string escape.
+- **27 offline Unicode transforms:** `UPPERCASE`, `lowercase`, `Title Case`, `Sentence case`, `Invert letter case`, `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `Train-Case`, `dot.case`, trim whitespace, collapse repeated whitespace, remove blank lines, remove line breaks, join lines, remove duplicate lines, sort lines, reverse line order, normalize Unicode (NFC), URL encode/decode, HTML escape/unescape, and Base64 encode/decode.
 - **Multi-select & custom ordering:** Enable, disable, and reorder transforms in the AMOLED Transform Manager. Selecting a single transform runs it directly on click; selecting two or more opens the paged transform menu.
 - **Built-in 640x420 monochrome Setup & Uninstall:** Run `Context Actions.exe --setup` or `--uninstall` for a 100% pure-Rust frameless installer with 7 locales (English, Turkish, German, French, Spanish, Arabic RTL, Persian RTL), atomic upgrade rollback, folder selection, Start Menu/Desktop shortcuts, and Windows Apps & Features registration.
 
@@ -94,7 +94,7 @@ The application is strictly local-first and offline by default. It contains no e
 - **Zero background network traffic:** No analytics, crash uploads, update pings, or background connections.
 - **Password field boundary:** Automatic selection suppresses the toolbar whenever UI Automation reports a password field. Explicit `Ctrl+Alt+Space` invocation exposes only Paste and Delete without reading password contents.
 - **Verified edit dispatch:** Cut, Paste, and Delete re-validate the focused element and selection bounds before dispatching keystrokes.
-- **Explicit browser handoff:** Search (Google, DuckDuckGo, Bing, Brave, Wikipedia) and Translate (Google Translate, DeepL, Bing Translator) open in your default browser only after an explicit click.
+- **Explicit browser handoff:** Search (Google, Bing, DuckDuckGo, or Ask every time) and Translate (Google Translate or DeepL to Turkish/English) open in your default browser only after an explicit click.
 
 ---
 
@@ -242,8 +242,9 @@ cargo build --locked --release
 The compiled executable is emitted at `target\release\context-actions.exe`.
 
 ### Runtime Controls & Built-in Installer Modes
-- **Normal Launch:** Run `Context Actions.exe` directly for portable operation; click the monochrome notification-area icon to open **Settings**.
-- **Built-in Setup Wizard:** Run `Context Actions.exe --setup` to install locally with shortcuts and Apps & Features uninstall integration.
+- **Normal Launch:** Run `Context Actions.exe` directly to open Settings and stay active in the notification area; launching again brings the existing Settings window to the foreground (single-instance guard). Pass `--background` to start silently in the system tray.
+- **System Tray Controls:** Left-click opens **Settings**; right-click opens the quick menu (**Settings**, **Enabled**, **About**, **Exit**).
+- **Built-in Setup Wizard:** Run `Context Actions.exe --setup` (portable/desktop channel) to install locally with shortcuts and Apps & Features uninstall integration.
 - **Built-in Uninstaller:** Run `Context Actions.exe --uninstall` (or remove from Windows Apps & Features).
 - **Shortcuts:** `Ctrl+Alt+Space` opens actions at the active caret; `Ctrl+Alt+Q` exits the application cleanly.
 
@@ -325,7 +326,7 @@ Uygulama varsayılan olarak %100 yerel ve çevrimdışı çalışır. Gömülü 
 - **Çift dil ve erişilebilirlik:** Windows arayüz dilini izleyen veya elle seçilebilen tam Türkçe (`tr-TR`) ve İngilizce (`en-US`) desteği ile Windows Yüksek Karşıtlık uyumu.
 
 ### <img src="assets/icons/cpu.svg" width="20" height="20" align="absmiddle" alt="" /> 27 Yerel Metin Dönüştürme ve Saf Rust Kurulum Sihirbazı
-- **27 çevrimdışı Unicode işlemi:** `BÜYÜK HARF`, `küçük harf`, `Başlık Biçimi`, `Cümle biçimi`, harf büyütme/küçültme tersine çevirme, `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `Train-Case`, `dot.case`, boşluk temizleme, boş satır silme, satır birleştirme, A-Z / Z-A sıralama, yinelenen satırları kaldırma, numaralandırma, ters çevirme, URL kodlama/çözme, HTML kaçış/çözme, Base64 kodlama/çözme ve JSON metin kaçışı.
+- **27 çevrimdışı Unicode işlemi:** `BÜYÜK HARF`, `küçük harf`, `Başlık Biçimi`, `Cümle biçimi`, harf büyüklüğünü tersine çevirme, `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `Train-Case`, `dot.case`, kenar boşluklarını ve tekrarlanan boşlukları temizleme, boş satırları ve satır sonlarını kaldırma, satırları birleştirme, yinelenen satırları kaldırma, satırları sıralama, satır sırasını tersine çevirme, Unicode normalizasyonu (NFC), URL kodlama/çözme, HTML kodlama/çözme ve Base64 kodlama/çözme.
 - **Çoklu seçim ve özel sıralama:** AMOLED Dönüştürme Yöneticisi üzerinden istediğiniz işlemleri seçip sıralayın. Tek işlem seçiliyse düğme doğrudan çalıştırır; iki veya daha fazla işlem seçiliyse sayfalı menü açılır.
 - **Dahili 640x420 monokrom Kurulum ve Kaldırma:** `Context Actions.exe --setup` veya `--uninstall` ile 7 dil (İngilizce, Türkçe, Almanca, Fransızca, İspanyolca, Arapça RTL, Farsça RTL), atomik yükseltme geri alımı, klasör seçimi, Başlat Menüsü/Masaüstü kısayolları ve Windows Uygulamalar ve Özellikler kaydı sunan saf Rust kurulum deneyimi.
 
@@ -369,7 +370,7 @@ cargo build --locked --release
 ./scripts/package-msix.ps1 -Architecture x64 -Binary target/release/context-actions.exe -Version 1.0.0.0 -Destination dist
 ```
 
-- **Taşınabilir Kullanım:** `Context Actions.exe` dosyasını doğrudan çalıştırın; bildirim alanındaki monokrom ikona tıklayarak **Ayarlar** penceresini açın.
+- **Taşınabilir Kullanım:** `Context Actions.exe` dosyasını doğrudan çalıştırın (Ayarlar penceresi açılır ve tekil örnek kilidi tekrar açılışlarda mevcut pencereyi öne getirir; sessiz tepsi başlangıcı için `--background` kullanın). Tepsi ikonuna sol tık **Ayarlar**'ı, sağ tık hızlı menüyü açar.
 - **Kurulum / Kaldırma:** `Context Actions.exe --setup` ile kurun, `Context Actions.exe --uninstall` veya Windows Ayarlar üzerinden kaldırın.
 
 ---

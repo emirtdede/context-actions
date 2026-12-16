@@ -8,15 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
+    ApplicationModel::{Activation::ActivationKind, AppInstance},
     Win32::{
         Foundation::*,
-        System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Ole::*},
+        System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Ole::*, Threading::*},
         UI::{
             Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
     },
-    core::{Interface, w},
+    core::{Interface, PCWSTR, w},
 };
 
 #[windows::core::implement(IUIAutomationEventHandler)]
@@ -60,7 +61,83 @@ use toolbar::{Action, Surface};
 const HOTKEY_EXIT: i32 = 1;
 const HOTKEY_SHOW: i32 = 2;
 const REFRESH: u32 = WM_APP + 1;
+const ACTIVATE_EXISTING: u32 = WM_APP + 2;
 const MAX_AGE: Duration = Duration::from_millis(650);
+const INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Vellium.ContextActions.SingleInstance");
+
+struct InstanceGuard(HANDLE);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Releases and closes the named session mutex created by this process.
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance(name: PCWSTR) -> Option<InstanceGuard> {
+    // SAFETY: Creates or opens a session-scoped named mutex for single-instance enforcement.
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, name) else {
+            return Some(InstanceGuard(HANDLE::default()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(InstanceGuard(handle))
+    }
+}
+
+fn has_background_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| {
+        let s = arg.as_ref();
+        s.eq_ignore_ascii_case("--background")
+            || s.eq_ignore_ascii_case("/background")
+            || s.eq_ignore_ascii_case("--silent")
+    })
+}
+
+fn started_in_background() -> bool {
+    if has_background_arg(std::env::args().skip(1)) {
+        return true;
+    }
+    if menu::is_msix_packaged()
+        && let Ok(args) = AppInstance::GetActivatedEventArgs()
+        && let Ok(kind) = args.Kind()
+        && kind == ActivationKind::StartupTask
+    {
+        return true;
+    }
+    false
+}
+
+fn signal_existing_instance(background: bool) {
+    if background {
+        return;
+    }
+    // SAFETY: Finds only our own existing toolbar window and asks it to foreground Settings.
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("ContextActionsNativeToolbar"), None)
+            && !existing.is_invalid()
+        {
+            let mut pid = 0_u32;
+            GetWindowThreadProcessId(existing, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+            let _ = PostMessageW(Some(existing), ACTIVATE_EXISTING, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Selection {
@@ -95,9 +172,16 @@ thread_local! {
 // All Win32 calls use handles from the current Windows session. The UI and COM
 // worker own their respective resources; only integer window identities cross threads.
 fn main() -> windows::core::Result<()> {
-    if let Some((mode, initial_dir)) = installer::parse_cli_mode() {
+    if !menu::is_msix_packaged()
+        && let Some((mode, initial_dir)) = installer::parse_cli_mode()
+    {
         return installer::run(mode, initial_dir);
     }
+    let background = started_in_background();
+    let Some(_instance_guard) = acquire_single_instance(INSTANCE_MUTEX_NAME) else {
+        signal_existing_instance(background);
+        return Ok(());
+    };
     menu::load_settings();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -168,6 +252,9 @@ fn main() -> windows::core::Result<()> {
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(instance), 0)?;
         let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         menu::notify_icon(popup, true);
+        if !background {
+            let _ = settings::open(popup);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if settings::dispatch(&mut msg) {
@@ -364,9 +451,18 @@ fn replace_selected_text(
     let mut copied = false;
     if edit_is_current(automation, previous, clicked) {
         if is_browser_window(previous.source) {
-            // SAFETY: The user chose the transformation. The clipboard receives only its result.
+            // SAFETY: Snapshot any prior Unicode text before temporary paste-based replacement,
+            // then restore it if nothing else touched the clipboard.
+            let prior = unsafe { read_clipboard_text(hwnd) };
             copied = unsafe { copy(hwnd, replacement) };
+            let seq_after = unsafe { GetClipboardSequenceNumber() };
             if copied && toolbar::send_edit(Action::Paste, previous.source) {
+                if let Some(prev_text) = prior {
+                    std::thread::sleep(Duration::from_millis(160));
+                    if unsafe { GetClipboardSequenceNumber() } == seq_after {
+                        let _ = unsafe { copy(hwnd, &prev_text) };
+                    }
+                }
                 return;
             }
         } else if toolbar::send_replacement(replacement, previous.source) {
@@ -625,10 +721,33 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION if wp.0 != 0 => {
+                settings::close();
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.shutdown(hwnd);
+                    }
+                });
+                menu::notify_icon(hwnd, false);
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
             WM_DESTROY => {
+                settings::close();
+                ACTIVE.with(|active| {
+                    if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        toolbar.shutdown(hwnd);
+                    }
+                });
                 menu::notify_icon(hwnd, false);
                 menu::release_icon();
                 PostQuitMessage(0);
+                LRESULT(0)
+            }
+            ACTIVATE_EXISTING => {
+                let _ = settings::open(hwnd);
+                ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
                 LRESULT(0)
             }
             registered
@@ -639,9 +758,20 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 menu::notify_icon(hwnd, true);
                 LRESULT(0)
             }
-            menu::TRAY_EVENT if lp.0 as u32 == WM_RBUTTONUP || lp.0 as u32 == WM_LBUTTONUP => {
+            menu::TRAY_EVENT if matches!(lp.0 as u32, WM_LBUTTONUP | WM_LBUTTONDBLCLK) => {
                 let _ = settings::open(hwnd);
                 ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
+                LRESULT(0)
+            }
+            menu::TRAY_EVENT if matches!(lp.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
+                menu::show_tray_menu(hwnd);
+                if !menu::is_enabled() {
+                    ACTIVE.with(|active| {
+                        if let Ok(mut toolbar) = active.try_borrow_mut() {
+                            toolbar.dismiss(hwnd);
+                        }
+                    });
+                }
                 LRESULT(0)
             }
             menu::REPLACE_FEEDBACK => {
@@ -699,6 +829,10 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_DISPLAYCHANGE => {
+                ACTIVE.with(|active| active.borrow_mut().reset_graphics(hwnd));
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
                 menu::refresh_tray_icon(hwnd);
                 ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
@@ -706,6 +840,31 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
         }
+    }
+}
+
+unsafe fn read_clipboard_text(hwnd: HWND) -> Option<Vec<u16>> {
+    // SAFETY: Reads CF_UNICODETEXT into an owned Vec<u16> while the clipboard lock is held.
+    unsafe {
+        if IsClipboardFormatAvailable(13).is_err() || OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<Vec<u16>> {
+            let handle = GetClipboardData(13).ok()?;
+            let mem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(mem).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = (GlobalSize(mem) / size_of::<u16>()).min(16_384);
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let owned = slice[..len].to_vec();
+            let _ = GlobalUnlock(mem);
+            Some(owned)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 
@@ -773,5 +932,24 @@ mod click_tests {
             }
             .follows(first, 500, 2, 2)
         );
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_duplicate_acquisition_until_dropped() {
+        let name = w!("Local\\Vellium.ContextActions.UnitTest.SingleInstance");
+        let first = acquire_single_instance(name);
+        assert!(first.is_some());
+        assert!(acquire_single_instance(name).is_none());
+        drop(first);
+        assert!(acquire_single_instance(name).is_some());
+    }
+
+    #[test]
+    fn background_arg_parser_detects_silent_startup_flags() {
+        assert!(has_background_arg(["--background"]));
+        assert!(has_background_arg(["/Background"]));
+        assert!(has_background_arg(["--silent"]));
+        assert!(!has_background_arg(["--setup"]));
+        assert!(!has_background_arg(std::iter::empty::<&str>()));
     }
 }

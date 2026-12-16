@@ -30,7 +30,13 @@ const COMPANY_NAME: &str = "Vellium Teknoloji Anonim Şirketi";
 const SITE_URL: &str = "https://vellium.dev";
 const SUPPORT_URL: &str = "https://vellium.dev/en/legal/support";
 const SHORTCUT_NAME: &str = "Context Actions.lnk";
-const DOC_FILES: [&str; 3] = ["README.md", "PRIVACY.md", "THIRD_PARTY_NOTICES.txt"];
+const DOC_FILES: [&str; 5] = [
+    "README.md",
+    "LICENSE",
+    "PRIVACY.md",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.txt",
+];
 
 #[derive(Clone)]
 pub(super) struct InstallConfig {
@@ -350,17 +356,15 @@ pub(super) fn schedule_self_cleanup(dir: &Path) {
         return;
     }
     let exe = dir.join(EXE_NAME);
-    let exe_str = exe.to_string_lossy();
-    let dir_str = dir.to_string_lossy();
-    if exe_str.contains('"') || dir_str.contains('"') {
-        return;
-    }
-    // Wait briefly for this process to exit, then delete only our known binary and empty folder.
-    let script = format!(
-        "ping -n 3 127.0.0.1 >nul & del /f /q \"{exe_str}\" >nul 2>&1 & rmdir \"{dir_str}\" >nul 2>&1"
-    );
+    // Pass paths strictly via environment variables so special characters (&, |, ^, %, spaces)
+    // in user profile paths can never alter command parsing.
     let _ = Command::new("cmd.exe")
-        .args(["/C", &script])
+        .env("VELLIUM_CLEANUP_EXE", &exe)
+        .env("VELLIUM_CLEANUP_DIR", dir)
+        .args([
+            "/C",
+            "ping -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1",
+        ])
         .creation_flags_no_window()
         .spawn();
 }
@@ -384,23 +388,49 @@ impl NoWindowExt for Command {
     }
 }
 
-fn stop_running_toolbar() {
-    // SAFETY: Finds only our own floating toolbar HWND and asks it to close cleanly.
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(w!("ContextActionsNativeToolbar"), None)
-            && !hwnd.is_invalid()
-        {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline {
-                if FindWindowW(w!("ContextActionsNativeToolbar"), None)
-                    .map_or(true, |h| h.is_invalid())
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(80));
+fn collect_toolbar_windows() -> Vec<HWND> {
+    extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let mut cls = [0_u16; 64];
+        // SAFETY: Reads top-level class name into fixed buffer and appends matching HWND to Vec.
+        unsafe {
+            let len = GetClassNameW(hwnd, &mut cls);
+            if len > 0
+                && String::from_utf16_lossy(&cls[..len as usize]) == "ContextActionsNativeToolbar"
+            {
+                let out = &mut *(lparam.0 as *mut Vec<HWND>);
+                out.push(hwnd);
             }
         }
+        true.into()
+    }
+    let mut windows = Vec::new();
+    // SAFETY: Enumerates top-level windows in the current session to locate all running instances.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut windows as *mut Vec<HWND>) as isize),
+        );
+    }
+    windows
+}
+
+fn stop_running_toolbar() {
+    let instances = collect_toolbar_windows();
+    if instances.is_empty() {
+        return;
+    }
+    // SAFETY: Posts WM_CLOSE to every running Context Actions toolbar instance cleanly.
+    unsafe {
+        for hwnd in instances {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if collect_toolbar_windows().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
@@ -468,7 +498,7 @@ fn register_uninstall_entry(
 
 fn set_autostart_entry(exe_path: &Path, enabled: bool) -> std::result::Result<(), String> {
     if enabled {
-        let quoted = format!("\"{}\"", exe_path.to_string_lossy());
+        let quoted = format!("\"{}\" --background", exe_path.to_string_lossy());
         set_reg_sz(RUN_KEY, RUN_VALUE, &quoted)?;
     } else {
         remove_autostart_entry();

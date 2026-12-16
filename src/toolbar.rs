@@ -1,6 +1,6 @@
 use super::{REQUESTS, Request, Selection, copy, menu};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     time::{Duration, Instant},
 };
 
@@ -154,7 +154,7 @@ pub(super) struct Surface {
     deadline: Option<Instant>,
     dpi: i32,
     glass: RefCell<Option<glass::Glass>>,
-    attempted_glass: bool,
+    glass_retry_after: Cell<Option<Instant>>,
     system_backdrop: bool,
     high_contrast: bool,
     radial: bool,
@@ -175,7 +175,7 @@ impl Surface {
             deadline: None,
             dpi: 96,
             glass: RefCell::new(None),
-            attempted_glass: false,
+            glass_retry_after: Cell::new(None),
             system_backdrop: false,
             high_contrast: false,
             radial: false,
@@ -809,7 +809,9 @@ impl Surface {
                             }
                             PanelHit::Next => {
                                 if let Some(panel) = self.panel.as_mut() {
-                                    panel.page += 1;
+                                    let max_page = panel.items.len().saturating_sub(1)
+                                        / panel.page_size.max(1);
+                                    panel.page = (panel.page + 1).min(max_page);
                                     panel.hover = None;
                                 }
                                 self.redraw(hwnd);
@@ -853,9 +855,28 @@ impl Surface {
     }
 
     pub(super) fn update_theme(&mut self, hwnd: HWND) {
+        self.glass_retry_after.set(None);
         if self.selection.is_some() {
             self.theme_changed(hwnd);
             self.redraw(hwnd);
+        }
+    }
+
+    pub(super) fn reset_graphics(&mut self, hwnd: HWND) {
+        if let Some(surface) = self.glass.get_mut().take() {
+            surface.detach();
+        }
+        self.glass_retry_after.set(None);
+        if self.selection.is_some() {
+            self.theme_changed(hwnd);
+            self.redraw(hwnd);
+        }
+    }
+
+    pub(super) fn shutdown(&mut self, hwnd: HWND) {
+        self.hide(hwnd);
+        if let Some(surface) = self.glass.get_mut().take() {
+            surface.detach();
         }
     }
 
@@ -887,9 +908,22 @@ impl Surface {
             // The popup is created with WS_EX_NOREDIRECTIONBITMAP so DWM never allocates a GDI
             // redirection bitmap behind the circular wheel; Composition handles every theme,
             // including High Contrast and WARP software fallback.
-            if !self.attempted_glass {
-                self.attempted_glass = true;
-                *self.glass.get_mut() = glass::Glass::new(hwnd).ok();
+            if self.glass.get_mut().is_none()
+                && self
+                    .glass_retry_after
+                    .get()
+                    .is_none_or(|until| Instant::now() >= until)
+            {
+                match glass::Glass::new(hwnd) {
+                    Ok(surface) => {
+                        *self.glass.get_mut() = Some(surface);
+                        self.glass_retry_after.set(None);
+                    }
+                    Err(_) => {
+                        self.glass_retry_after
+                            .set(Some(Instant::now() + Duration::from_secs(2)));
+                    }
+                }
             }
             let using_comp = self.glass.get_mut().is_some();
             let material = if using_comp {
@@ -971,6 +1005,8 @@ impl Surface {
                 if let Some(surface) = glass.take() {
                     surface.detach();
                 }
+                self.glass_retry_after
+                    .set(Some(Instant::now() + Duration::from_secs(2)));
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }

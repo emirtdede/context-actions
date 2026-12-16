@@ -7,18 +7,19 @@ use std::sync::{
 };
 use std::time::Instant;
 use windows::{
+    ApplicationModel::{StartupTask, StartupTaskState},
     Win32::{
         Foundation::*,
         Globalization::GetUserDefaultUILanguage,
         Graphics::Gdi::{COLOR_WINDOW, GetSysColor},
-        System::Registry::*,
+        System::{Com::*, Registry::*},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Shell::*,
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, w},
+    core::{PCWSTR, h, w},
 };
 
 pub(super) const TRAY_EVENT: u32 = WM_APP + 4;
@@ -27,6 +28,7 @@ pub(super) const REPLACE_FEEDBACK: u32 = WM_APP + 6;
 
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(true);
 const DEFAULTS: u32 = 0xFF;
+const DISABLED_BIT: u32 = 1 << 30;
 static PREFERENCES: AtomicU32 = AtomicU32::new(DEFAULTS);
 pub(super) const TRANSFORM_COUNT: usize = text::TRANSFORMS.len();
 const ALL_TRANSFORMS_MASK: u32 = (1_u32 << TRANSFORM_COUNT) - 1;
@@ -124,22 +126,58 @@ pub(super) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
+pub(super) fn is_enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
+pub(super) fn set_enabled(hwnd: HWND, enabled: bool) {
+    ENABLED.store(enabled, Relaxed);
+    let old = PREFERENCES.load(Relaxed);
+    let next = if enabled {
+        old & !DISABLED_BIT
+    } else {
+        old | DISABLED_BIT
+    };
+    save_preferences(next);
+    refresh_tray_icon(hwnd);
+    super::settings::sync_enabled();
+}
+
+pub(super) fn show_tray_toast(hwnd: HWND, body: &str, warning: bool) {
+    let mut data = build_tray_data(hwnd);
+    data.uFlags |= NIF_INFO;
+    data.dwInfoFlags =
+        NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME | if warning { NIIF_WARNING } else { NIIF_INFO };
+    for (target, unit) in data
+        .szInfoTitle
+        .iter_mut()
+        .zip("Context Actions".encode_utf16())
+    {
+        *target = unit;
+    }
+    let max_body = data.szInfo.len().saturating_sub(1);
+    for (target, unit) in data
+        .szInfo
+        .iter_mut()
+        .take(max_body)
+        .zip(body.encode_utf16())
+    {
+        *target = unit;
+    }
+    // SAFETY: Non-blocking native Windows tray notification scoped to our own icon.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
 pub(super) fn replacement_feedback(hwnd: HWND, copied: bool) {
     let message = match (tr(), copied) {
-        (true, true) => w!("Dönüştürülen metin panoya kopyalandı. Ctrl+V ile yapıştırabilirsin."),
-        (false, true) => w!("The converted text was copied. Press Ctrl+V to paste it."),
-        (true, false) => w!("Metin değiştirilemedi ve sonuç panoya kopyalanamadı."),
-        (false, false) => w!("The text could not be replaced or copied."),
+        (true, true) => "Dönüştürülen metin panoya kopyalandı. Ctrl+V ile yapıştırabilirsin.",
+        (false, true) => "Converted text copied to clipboard. Press Ctrl+V to paste.",
+        (true, false) => "Metin değiştirilemedi ve sonuç panoya kopyalanamadı.",
+        (false, false) => "The text could not be replaced or copied.",
     };
-    // SAFETY: The strings are static and this function runs on the application's UI thread.
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            message,
-            w!("Context Actions"),
-            MB_OK | MB_ICONINFORMATION,
-        )
-    };
+    show_tray_toast(hwnd, message, !copied);
 }
 
 const TRAY_WHITE_ICO: &[u8] = include_bytes!("../assets/tray-white.ico");
@@ -333,10 +371,82 @@ fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         hIcon: tray_icon().unwrap_or_default(),
         ..Default::default()
     };
-    for (target, unit) in data.szTip.iter_mut().zip("Context Actions".encode_utf16()) {
+    let tip = if is_enabled() {
+        "Context Actions"
+    } else if tr() {
+        "Context Actions (Duraklatıldı)"
+    } else {
+        "Context Actions (Paused)"
+    };
+    let max_tip = data.szTip.len().saturating_sub(1);
+    for (target, unit) in data.szTip.iter_mut().take(max_tip).zip(tip.encode_utf16()) {
         *target = unit;
     }
     data
+}
+
+pub(super) fn show_tray_menu(hwnd: HWND) {
+    const CMD_SETTINGS: usize = 1;
+    const CMD_TOGGLE: usize = 2;
+    const CMD_ABOUT: usize = 3;
+    const CMD_EXIT: usize = 4;
+
+    let turkish = tr();
+    let settings_lbl = wide(if turkish { "Ayarlar" } else { "Settings" });
+    let enabled_lbl = wide(if turkish { "Etkin" } else { "Enabled" });
+    let about_lbl = wide(if turkish { "Hakkında" } else { "About" });
+    let exit_lbl = wide(if turkish { "Çıkış" } else { "Exit" });
+
+    // SAFETY: Creates a temporary Win32 popup menu for our notification icon and destroys it immediately.
+    let command = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            let _ = super::settings::open(hwnd);
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(settings_lbl.as_ptr()));
+        let check_flag = if is_enabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let _ = AppendMenuW(menu, check_flag, CMD_TOGGLE, PCWSTR(enabled_lbl.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ABOUT, PCWSTR(about_lbl.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_lbl.as_ptr()));
+        let _ = SetMenuDefaultItem(menu, CMD_SETTINGS as u32, 0);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let selected = TrackPopupMenuEx(
+            menu,
+            (TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        selected.0 as usize
+    };
+
+    match command {
+        CMD_SETTINGS => {
+            let _ = super::settings::open(hwnd);
+        }
+        CMD_TOGGLE => {
+            set_enabled(hwnd, !is_enabled());
+        }
+        CMD_ABOUT => {
+            super::about::open(hwnd);
+        }
+        CMD_EXIT => {
+            // SAFETY: Posts WM_CLOSE to our own toolbar window for graceful shutdown.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn notify_icon(hwnd: HWND, add: bool) {
@@ -360,13 +470,21 @@ pub(super) fn restore_defaults(hwnd: HWND) {
     save_transform_mask(ALL_TRANSFORMS_MASK);
     save_transform_order(default_transform_order());
     ENABLED.store(true, Relaxed);
+    refresh_tray_icon(hwnd);
     if has_startup_entry() {
         toggle_startup(hwnd, true);
     }
 }
 
-pub(super) fn toggle_visibility(index: usize) {
-    save_preferences(PREFERENCES.load(Relaxed) ^ (1 << index));
+pub(super) fn toggle_visibility(index: usize) -> bool {
+    let current = PREFERENCES.load(Relaxed);
+    let bit = 1_u32 << index;
+    let next = current ^ bit;
+    if (next & 0xFF) == 0 {
+        return false;
+    }
+    save_preferences(next);
+    true
 }
 
 pub(super) fn transform_order() -> [u8; TRANSFORM_COUNT] {
@@ -460,9 +578,13 @@ const STARTUP_NAME: PCWSTR = w!("Context Actions Native");
 
 pub(super) fn load_settings() {
     if let Some(value) = read_dword(SETTINGS_KEY, w!("Preferences")) {
-        PREFERENCES.store(migrate_preferences(value), Relaxed);
+        let migrated = migrate_preferences(value);
+        PREFERENCES.store(migrated, Relaxed);
+        ENABLED.store((migrated & DISABLED_BIT) == 0, Relaxed);
     } else if let Some(value @ 0..=2) = read_dword(SETTINGS_KEY, w!("Theme")) {
-        PREFERENCES.store(migrate_preferences(DEFAULTS | (value << 8)), Relaxed);
+        let migrated = migrate_preferences(DEFAULTS | (value << 8));
+        PREFERENCES.store(migrated, Relaxed);
+        ENABLED.store(true, Relaxed);
     }
     let mask = match read_dword(SETTINGS_KEY, w!("TransformMask")) {
         Some(raw) => raw & ALL_TRANSFORMS_MASK,
@@ -595,7 +717,74 @@ fn save_preferences(value: u32) {
     }
 }
 
+fn query_msix_startup_state() -> Option<StartupTaskState> {
+    std::thread::spawn(|| {
+        // SAFETY: Initializes MTA on a dedicated short-lived thread so WinRT join never blocks STA.
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let state = StartupTask::GetAsync(h!("ContextActionsStartup"))
+            .ok()
+            .and_then(|op| op.join().ok())
+            .and_then(|task| task.State().ok());
+        if init {
+            // SAFETY: Matches CoInitializeEx on this helper thread.
+            unsafe { CoUninitialize() };
+        }
+        state
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+fn toggle_msix_startup(disable: bool) -> Option<StartupTaskState> {
+    std::thread::spawn(move || {
+        // SAFETY: Initializes MTA on a dedicated short-lived thread for WinRT StartupTask calls.
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let result = (|| -> Option<StartupTaskState> {
+            let task = StartupTask::GetAsync(h!("ContextActionsStartup"))
+                .ok()?
+                .join()
+                .ok()?;
+            if disable {
+                let _ = task.Disable();
+                task.State().ok()
+            } else {
+                task.RequestEnableAsync().ok()?.join().ok()
+            }
+        })();
+        if init {
+            // SAFETY: Matches CoInitializeEx on this helper thread.
+            unsafe { CoUninitialize() };
+        }
+        result
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+fn open_windows_startup_settings(hwnd: HWND) {
+    let uri = wide("ms-settings:startupapps");
+    // SAFETY: Fixed Windows Settings URI for Startup Apps.
+    let _ = unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(uri.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
 pub(super) fn has_startup_entry() -> bool {
+    if is_msix_packaged() {
+        return matches!(
+            query_msix_startup_state(),
+            Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+        );
+    }
     let mut bytes = 0;
     // SAFETY: Only the size of this app's startup value is queried.
     (unsafe {
@@ -612,6 +801,18 @@ pub(super) fn has_startup_entry() -> bool {
 }
 
 pub(super) fn toggle_startup(hwnd: HWND, enabled: bool) {
+    if is_msix_packaged() {
+        match toggle_msix_startup(enabled) {
+            Some(StartupTaskState::DisabledByUser | StartupTaskState::DisabledByPolicy)
+                if !enabled =>
+            {
+                open_windows_startup_settings(hwnd);
+            }
+            Some(_) => {}
+            None => open_windows_startup_settings(hwnd),
+        }
+        return;
+    }
     use std::os::windows::ffi::OsStrExt;
     // SAFETY: Only this application's per-user value is touched, on a menu click.
     let success = unsafe {
@@ -621,7 +822,8 @@ pub(super) fn toggle_startup(hwnd: HWND, enabled: bool) {
             let path: Vec<_> = [u16::from(b'"')]
                 .into_iter()
                 .chain(exe.as_os_str().encode_wide())
-                .chain([u16::from(b'"'), 0])
+                .chain("\" --background".encode_utf16())
+                .chain([0])
                 .collect();
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -637,19 +839,11 @@ pub(super) fn toggle_startup(hwnd: HWND, enabled: bool) {
     };
     if !success {
         let detail = if tr() {
-            w!("Windows başlangıç tercihi kaydedilemedi.")
+            "Windows başlangıç tercihi kaydedilemedi."
         } else {
-            w!("Could not update the Windows startup preference.")
+            "Could not update the Windows startup preference."
         };
-        // SAFETY: Strings are static and hwnd belongs to this menu.
-        unsafe {
-            MessageBoxW(
-                Some(hwnd),
-                detail,
-                w!("Context Actions"),
-                MB_OK | MB_ICONWARNING,
-            )
-        };
+        show_tray_toast(hwnd, detail, true);
     }
 }
 
@@ -713,7 +907,14 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, select
                 }
                 2 => {
                     // SAFETY: The user explicitly chose to copy the selected text.
-                    let _ = unsafe { copy(hwnd, &selection.text) };
+                    let copied = unsafe { copy(hwnd, &selection.text) };
+                    let msg = match (tr(), copied) {
+                        (true, true) => "Düz metin panoya kopyalandı.",
+                        (false, true) => "Plain text copied to clipboard.",
+                        (true, false) => "Metin panoya kopyalanamadı.",
+                        (false, false) => "Could not copy text to clipboard.",
+                    };
+                    show_tray_toast(hwnd, msg, !copied);
                 }
                 3 => {
                     if let Some(url) = text::browser_url(11 + Preference::Translation.get(), &text)
@@ -921,6 +1122,18 @@ mod tests {
         dup[1] = 0;
         assert_eq!(validate_transform_order(&dup), None);
         assert_eq!(validate_transform_order(&default[..5]), None);
+    }
+
+    #[test]
+    fn disabled_bit_and_visibility_guard_preserve_neighbors() {
+        let with_disabled = DEFAULTS | (4 << 26) | (1 << 29) | DISABLED_BIT;
+        assert_eq!(migrate_preferences(with_disabled), with_disabled);
+        assert_ne!(with_disabled & DISABLED_BIT, 0);
+        assert_eq!((with_disabled >> 26) & 7, 4);
+        assert_eq!((with_disabled >> 29) & 1, 1);
+
+        let only_copy = 1_u32 << 1;
+        assert_eq!((only_copy ^ (1 << 1)) & 0xFF, 0);
     }
 
     #[test]

@@ -51,6 +51,7 @@ const TITLEBAR_H: f32 = 42.0;
 const ANIM_TIMER: usize = 1;
 const COPIED_TIMER: usize = 2;
 const WM_WORKER_EVENT: u32 = WM_APP + 40;
+const INSTALLER_MUTEX_NAME: PCWSTR = w!("Local\\Vellium.ContextActions.Installer");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -187,6 +188,7 @@ struct UiState {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     worker_busy: bool,
+    fast_timer: bool,
 }
 
 impl UiState {
@@ -232,7 +234,15 @@ impl UiState {
             hover: None,
             pressed: None,
             worker_busy: false,
+            fast_timer: false,
         }
+    }
+
+    fn wants_fast_timer(&self) -> bool {
+        self.screen == Screen::Progress
+            || (self.options_open && self.current_options_anim() < 1.0)
+            || (!self.options_open && self.current_options_anim() > 0.0)
+            || self.screen_changed_at.elapsed().as_secs_f32() < 0.35
     }
 
     fn set_screen(&mut self, next: Screen) {
@@ -320,6 +330,23 @@ pub(crate) fn parse_cli_mode() -> Option<(Mode, Option<PathBuf>)> {
 }
 
 pub(crate) fn run(mode: Mode, initial_dir: Option<PathBuf>) -> Result<()> {
+    let Some(_guard) = crate::acquire_single_instance(INSTALLER_MUTEX_NAME) else {
+        // SAFETY: Brings the already-running installer window to the foreground.
+        unsafe {
+            if let Ok(existing) = FindWindowW(w!("VelliumContextActionsSetup"), None)
+                && !existing.is_invalid()
+            {
+                let mut pid = 0_u32;
+                GetWindowThreadProcessId(existing, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+            }
+        }
+        return Ok(());
+    };
     // SAFETY: Standard Win32 message loop for our frameless layered installer window.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -410,7 +437,7 @@ pub(crate) fn run(mode: Mode, initial_dir: Option<PathBuf>) -> Result<()> {
         render_layered(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetTimer(Some(hwnd), ANIM_TIMER, 33, None);
+        let _ = SetTimer(Some(hwnd), ANIM_TIMER, 80, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -962,14 +989,24 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == ANIM_TIMER => {
-                let needs_frame = STATE.with(|cell| {
-                    cell.borrow().as_ref().is_some_and(|st| {
-                        !st.reduced_motion
-                            || st.screen == Screen::Progress
-                            || (st.options_open && st.options_anim < 1.0)
-                            || (!st.options_open && st.options_anim > 0.0)
-                    })
+                let (needs_frame, switch_timer) = STATE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let Some(st) = guard.as_mut() else {
+                        return (false, None);
+                    };
+                    let wants_fast = st.wants_fast_timer();
+                    let next_ms = if wants_fast != st.fast_timer {
+                        st.fast_timer = wants_fast;
+                        Some(if wants_fast { 33_u32 } else { 80_u32 })
+                    } else {
+                        None
+                    };
+                    let draw = !st.reduced_motion || wants_fast;
+                    (draw, next_ms)
                 });
+                if let Some(ms) = switch_timer {
+                    let _ = SetTimer(Some(hwnd), ANIM_TIMER, ms, None);
+                }
                 if needs_frame && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
                     render_layered(hwnd);
                 }
@@ -1160,8 +1197,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                     return LRESULT(0);
                 }
-                if vk == b'A' as u16 && (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0
-                {
+                let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                if ctrl_down && vk == b'A' as u16 {
                     let cleared = STATE.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let Some(st) = guard.as_mut() else {
@@ -1176,6 +1213,35 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     });
                     if cleared {
                         render_layered(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl_down && vk == b'C' as u16 {
+                    let text = STATE.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .filter(|st| st.path_focused)
+                            .map(|st| st.install_dir.clone())
+                    });
+                    if let Some(text) = text {
+                        let wide: Vec<u16> = text.encode_utf16().collect();
+                        let _ = crate::copy(hwnd, &wide);
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl_down && vk == b'V' as u16 {
+                    let focused =
+                        STATE.with(|cell| cell.borrow().as_ref().is_some_and(|st| st.path_focused));
+                    if focused && let Some(raw_u16) = crate::read_clipboard_text(hwnd) {
+                        let pasted = sanitize_pasted_path(&String::from_utf16_lossy(&raw_u16));
+                        if !pasted.is_empty() {
+                            STATE.with(|cell| {
+                                if let Some(st) = cell.borrow_mut().as_mut() {
+                                    st.install_dir = pasted;
+                                }
+                            });
+                            render_layered(hwnd);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -3062,6 +3128,17 @@ fn colorref_to_d2d(color: COLORREF, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+fn sanitize_pasted_path(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect::<String>();
+    trimmed.trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::ops::validate_install_dir;
@@ -3197,5 +3274,14 @@ mod tests {
         assert!(Locale::Fa.is_rtl());
         assert!(!Locale::Tr.is_rtl());
         assert!(!Locale::En.is_rtl());
+    }
+
+    #[test]
+    fn sanitize_pasted_path_strips_quotes_and_control_chars() {
+        assert_eq!(
+            sanitize_pasted_path("  \"C:\\Users\\Test\\Apps\\Context Actions\"\r\n"),
+            r"C:\Users\Test\Apps\Context Actions"
+        );
+        assert_eq!(sanitize_pasted_path("\r\n\t  "), "");
     }
 }
