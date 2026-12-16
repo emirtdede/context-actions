@@ -1,0 +1,613 @@
+//! Real Windows per-user installation, atomic upgrade/rollback, shortcut creation,
+//! native folder picker, Apps & Features registration, and safe uninstall operations.
+use super::i18n::Locale;
+use crate::menu;
+use std::{
+    fs,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{Com::*, Registry::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::{Interface, PCWSTR, PWSTR, w},
+};
+
+pub(super) const APP_NAME: &str = "Context Actions";
+pub(super) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(super) const EXE_NAME: &str = "Context Actions.exe";
+pub(super) const UNINSTALL_REG_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VelliumContextActions");
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("Context Actions Native");
+const PREFS_KEY: PCWSTR = w!("Software\\Vellium\\Context Actions Native");
+const COMPANY_NAME: &str = "Vellium Teknoloji Anonim Şirketi";
+const SITE_URL: &str = "https://vellium.dev";
+const SUPPORT_URL: &str = "https://vellium.dev/en/legal/support";
+const SHORTCUT_NAME: &str = "Context Actions.lnk";
+const DOC_FILES: [&str; 3] = ["README.md", "PRIVACY.md", "THIRD_PARTY_NOTICES.txt"];
+
+#[derive(Clone)]
+pub(super) struct InstallConfig {
+    pub(super) install_dir: PathBuf,
+    pub(super) desktop_shortcut: bool,
+    pub(super) start_menu_shortcut: bool,
+    pub(super) autostart: bool,
+    pub(super) locale: Locale,
+}
+
+#[derive(Clone)]
+pub(super) struct UninstallConfig {
+    pub(super) install_dir: Option<PathBuf>,
+    pub(super) delete_user_data: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ExistingInstall {
+    pub(super) version: String,
+    pub(super) install_dir: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ProgressStage {
+    Validate,
+    StopRunning,
+    CopyFiles,
+    Shortcuts,
+    Finalize,
+    RemoveShortcuts,
+    RemoveFiles,
+}
+
+pub(super) fn default_install_dir() -> PathBuf {
+    known_folder(&FOLDERID_LocalAppData)
+        .unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\AppData\Local"))
+        })
+        .join("Programs")
+        .join(APP_NAME)
+}
+
+pub(super) fn estimated_size_mb() -> u32 {
+    let exe_bytes = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::metadata(p).ok())
+        .map_or(1_500_000, |m| m.len());
+    ((exe_bytes + 512 * 1024) / (1024 * 1024)).max(2) as u32
+}
+
+pub(super) fn detect_existing_install() -> Option<ExistingInstall> {
+    let version = read_reg_sz(UNINSTALL_REG_KEY, w!("DisplayVersion"))?;
+    let dir = read_reg_sz(UNINSTALL_REG_KEY, w!("InstallLocation"))
+        .map(PathBuf::from)
+        .unwrap_or_else(default_install_dir);
+    Some(ExistingInstall {
+        version,
+        install_dir: dir,
+    })
+}
+
+pub(super) fn validate_install_dir(
+    raw: &Path,
+    locale: Locale,
+) -> std::result::Result<PathBuf, String> {
+    let tr = locale == Locale::Tr;
+    let text = raw.to_string_lossy().trim().to_owned();
+    if text.is_empty() {
+        return Err(if tr {
+            "Kurulum klasörü boş bırakılamaz."
+        } else {
+            "Install folder cannot be empty."
+        }
+        .into());
+    }
+    let path = PathBuf::from(&text);
+    if !path.is_absolute() {
+        return Err(if tr {
+            "Kurulum klasörü mutlak bir dosya yolu olmalıdır."
+        } else {
+            "Install folder must be an absolute path."
+        }
+        .into());
+    }
+    let mut normal_count = 0usize;
+    let mut has_prefix = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) => has_prefix = true,
+            Component::RootDir => {}
+            Component::Normal(_) => normal_count += 1,
+            Component::CurDir | Component::ParentDir => {
+                return Err(if tr {
+                    "Kurulum yolu göreceli (..) klasör içeremez."
+                } else {
+                    "Install folder cannot contain relative segments."
+                }
+                .into());
+            }
+        }
+    }
+    if !has_prefix || normal_count < 2 {
+        return Err(if tr {
+            "Sürücü kökü yerine uygulamaya özel bir alt klasör seçin."
+        } else {
+            "Choose a dedicated application subfolder rather than a drive root."
+        }
+        .into());
+    }
+    let lower = text.to_ascii_lowercase();
+    for forbidden in [r"\windows", r"\system32", r"\syswow64"] {
+        if lower.contains(forbidden) {
+            return Err(if tr {
+                "Sistem klasörleri kurulum hedefi olarak kullanılamaz."
+            } else {
+                "System directories cannot be used as the install destination."
+            }
+            .into());
+        }
+    }
+    // Reject symlinks/reparse points on existing target or its existing parent.
+    let mut probe = path.as_path();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    if probe.exists()
+        && let Ok(meta) = fs::symlink_metadata(probe)
+        && meta.file_type().is_symlink()
+    {
+        return Err(if tr {
+            "Kurulum hedefi bir sembolik bağlantı üzerinden geçemez."
+        } else {
+            "Install destination cannot point through a symbolic link."
+        }
+        .into());
+    }
+    Ok(path)
+}
+
+pub(super) fn pick_folder_dialog(owner: HWND, current: &Path) -> Option<PathBuf> {
+    // SAFETY: Runs on the STA UI thread with owned HWND and frees COM shell allocations cleanly.
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            if current.exists() {
+                let wide = to_wide_os(current.as_os_str());
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+            if dialog.Show(Some(owner)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let raw: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let selected = pwstr_to_path(raw);
+            CoTaskMemFree(Some(raw.0.cast()));
+            selected
+        })();
+        if com_init {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+pub(super) fn run_install(
+    cfg: &InstallConfig,
+    mut report: impl FnMut(u8, ProgressStage),
+) -> std::result::Result<PathBuf, String> {
+    report(8, ProgressStage::Validate);
+    let target_dir = validate_install_dir(&cfg.install_dir, cfg.locale)?;
+    let source_exe = std::env::current_exe()
+        .map_err(|e| format!("Could not resolve current executable: {e}"))?;
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Could not create destination folder: {e}"))?;
+
+    // Verify write permission cleanly before modifying existing binaries.
+    let probe = target_dir.join(".vellium-write-check.tmp");
+    fs::write(&probe, b"ok").map_err(|e| format!("Destination folder is not writable: {e}"))?;
+    let _ = fs::remove_file(&probe);
+
+    report(26, ProgressStage::StopRunning);
+    stop_running_toolbar();
+
+    report(48, ProgressStage::CopyFiles);
+    let target_exe = target_dir.join(EXE_NAME);
+    let same_file = same_path(&source_exe, &target_exe);
+    let backup_exe = target_dir.join("Context Actions.exe.bak");
+    if !same_file {
+        let tmp_exe = target_dir.join("Context Actions.exe.tmp");
+        let copied = fs::copy(&source_exe, &tmp_exe)
+            .map_err(|e| format!("Failed to stage executable: {e}"))?;
+        let expected = fs::metadata(&source_exe)
+            .map_err(|e| format!("Failed to read source executable metadata: {e}"))?
+            .len();
+        if copied != expected {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err("Staged executable size verification failed.".into());
+        }
+        let had_existing = target_exe.exists();
+        if had_existing {
+            let _ = fs::remove_file(&backup_exe);
+            fs::rename(&target_exe, &backup_exe)
+                .map_err(|e| format!("Existing binary is locked and cannot be replaced: {e}"))?;
+        }
+        if let Err(err) = fs::rename(&tmp_exe, &target_exe) {
+            let _ = fs::remove_file(&tmp_exe);
+            if had_existing {
+                let _ = fs::rename(&backup_exe, &target_exe);
+            }
+            return Err(format!("Atomic binary replacement failed: {err}"));
+        }
+        let _ = fs::remove_file(&backup_exe);
+    }
+
+    if let Some(src_dir) = source_exe.parent() {
+        for doc in DOC_FILES {
+            let src_doc = src_dir.join(doc);
+            let dst_doc = target_dir.join(doc);
+            if src_doc.exists() && !same_path(&src_doc, &dst_doc) {
+                let _ = fs::copy(&src_doc, &dst_doc);
+            }
+        }
+    }
+
+    report(74, ProgressStage::Shortcuts);
+    if cfg.desktop_shortcut
+        && let Some(desktop) = known_folder(&FOLDERID_Desktop)
+    {
+        create_shortcut(&desktop.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
+    }
+    if cfg.start_menu_shortcut
+        && let Some(programs) = known_folder(&FOLDERID_Programs)
+    {
+        create_shortcut(&programs.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
+    }
+    register_uninstall_entry(&target_dir, &target_exe)?;
+    set_autostart_entry(&target_exe, cfg.autostart)?;
+
+    if let Some(lang_idx) = cfg.locale.app_pref_language() {
+        menu::load_settings();
+        menu::Preference::Language.set(lang_idx);
+    }
+
+    report(94, ProgressStage::Finalize);
+    report(100, ProgressStage::Finalize);
+    Ok(target_exe)
+}
+
+pub(super) fn run_uninstall(
+    cfg: &UninstallConfig,
+    mut report: impl FnMut(u8, ProgressStage),
+) -> std::result::Result<Option<PathBuf>, String> {
+    report(12, ProgressStage::StopRunning);
+    stop_running_toolbar();
+
+    report(38, ProgressStage::RemoveShortcuts);
+    remove_autostart_entry();
+    if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
+        let _ = fs::remove_file(desktop.join(SHORTCUT_NAME));
+    }
+    if let Some(programs) = known_folder(&FOLDERID_Programs) {
+        let _ = fs::remove_file(programs.join(SHORTCUT_NAME));
+    }
+    let reg_dir = read_reg_sz(UNINSTALL_REG_KEY, w!("InstallLocation")).map(PathBuf::from);
+    delete_reg_tree(UNINSTALL_REG_KEY);
+    if cfg.delete_user_data {
+        delete_reg_tree(PREFS_KEY);
+    }
+
+    report(72, ProgressStage::RemoveFiles);
+    let target_dir = cfg.install_dir.clone().or(reg_dir);
+    let mut deferred_self_dir = None;
+    if let Some(dir) = target_dir
+        && validate_install_dir(&dir, Locale::En).is_ok()
+        && dir.exists()
+    {
+        for doc in DOC_FILES {
+            let _ = fs::remove_file(dir.join(doc));
+        }
+        let installed_exe = dir.join(EXE_NAME);
+        let self_exe = std::env::current_exe().ok();
+        if self_exe
+            .as_ref()
+            .is_some_and(|cur| same_path(cur, &installed_exe))
+        {
+            deferred_self_dir = Some(dir);
+        } else {
+            if installed_exe.exists() {
+                fs::remove_file(&installed_exe)
+                    .map_err(|e| format!("Could not remove installed executable: {e}"))?;
+            }
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
+    report(100, ProgressStage::Finalize);
+    Ok(deferred_self_dir)
+}
+
+pub(super) fn schedule_self_cleanup(dir: &Path) {
+    if validate_install_dir(dir, Locale::En).is_err() {
+        return;
+    }
+    let exe = dir.join(EXE_NAME);
+    let exe_str = exe.to_string_lossy();
+    let dir_str = dir.to_string_lossy();
+    if exe_str.contains('"') || dir_str.contains('"') {
+        return;
+    }
+    // Wait briefly for this process to exit, then delete only our known binary and empty folder.
+    let script = format!(
+        "ping -n 3 127.0.0.1 >nul & del /f /q \"{exe_str}\" >nul 2>&1 & rmdir \"{dir_str}\" >nul 2>&1"
+    );
+    let _ = Command::new("cmd.exe")
+        .args(["/C", &script])
+        .creation_flags_no_window()
+        .spawn();
+}
+
+pub(super) fn launch_installed(exe: &Path) {
+    if !exe.exists() {
+        return;
+    }
+    let _ = Command::new(exe).spawn();
+}
+
+trait NoWindowExt {
+    fn creation_flags_no_window(&mut self) -> &mut Self;
+}
+
+impl NoWindowExt for Command {
+    fn creation_flags_no_window(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        self.creation_flags(CREATE_NO_WINDOW)
+    }
+}
+
+fn stop_running_toolbar() {
+    // SAFETY: Finds only our own floating toolbar HWND and asks it to close cleanly.
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("ContextActionsNativeToolbar"), None)
+            && !hwnd.is_invalid()
+        {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if FindWindowW(w!("ContextActionsNativeToolbar"), None)
+                    .map_or(true, |h| h.is_invalid())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+fn create_shortcut(
+    lnk_path: &Path,
+    target_exe: &Path,
+    work_dir: &Path,
+) -> std::result::Result<(), String> {
+    // SAFETY: Initializes COM on the worker thread for ShellLink/IPersistFile creation and cleans up.
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> std::result::Result<(), String> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Failed to create shortcut COM object: {e}"))?;
+            let target_w = to_wide_os(target_exe.as_os_str());
+            let dir_w = to_wide_os(work_dir.as_os_str());
+            let desc_w = to_wide_str("Context Actions · Vellium");
+            link.SetPath(PCWSTR(target_w.as_ptr()))
+                .map_err(|e| format!("Failed to set shortcut target: {e}"))?;
+            link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()))
+                .map_err(|e| format!("Failed to set shortcut directory: {e}"))?;
+            link.SetDescription(PCWSTR(desc_w.as_ptr()))
+                .map_err(|e| format!("Failed to set shortcut description: {e}"))?;
+            link.SetIconLocation(PCWSTR(target_w.as_ptr()), 0)
+                .map_err(|e| format!("Failed to set shortcut icon: {e}"))?;
+            let persist: IPersistFile = link
+                .cast()
+                .map_err(|e| format!("Failed to cast shortcut to IPersistFile: {e}"))?;
+            let lnk_w = to_wide_os(lnk_path.as_os_str());
+            persist
+                .Save(PCWSTR(lnk_w.as_ptr()), true)
+                .map_err(|e| format!("Failed to save shortcut file: {e}"))?;
+            Ok(())
+        })();
+        if com_init {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+fn register_uninstall_entry(
+    install_dir: &Path,
+    exe_path: &Path,
+) -> std::result::Result<(), String> {
+    let exe_str = exe_path.to_string_lossy();
+    let dir_str = install_dir.to_string_lossy();
+    let uninstall_cmd = format!("\"{exe_str}\" --uninstall");
+    let size_kb = (estimated_size_mb() * 1024).max(1024);
+
+    set_reg_sz(UNINSTALL_REG_KEY, w!("DisplayName"), APP_NAME)?;
+    set_reg_sz(UNINSTALL_REG_KEY, w!("DisplayVersion"), APP_VERSION)?;
+    set_reg_sz(UNINSTALL_REG_KEY, w!("Publisher"), COMPANY_NAME)?;
+    let display_icon = format!("{exe_str},0");
+    set_reg_sz(UNINSTALL_REG_KEY, w!("DisplayIcon"), &display_icon)?;
+    set_reg_sz(UNINSTALL_REG_KEY, w!("InstallLocation"), &dir_str)?;
+    set_reg_sz(UNINSTALL_REG_KEY, w!("UninstallString"), &uninstall_cmd)?;
+    set_reg_sz(UNINSTALL_REG_KEY, w!("URLInfoAbout"), SITE_URL)?;
+    set_reg_sz(UNINSTALL_REG_KEY, w!("HelpLink"), SUPPORT_URL)?;
+    set_reg_dword(UNINSTALL_REG_KEY, w!("EstimatedSize"), size_kb)?;
+    set_reg_dword(UNINSTALL_REG_KEY, w!("NoModify"), 1)?;
+    set_reg_dword(UNINSTALL_REG_KEY, w!("NoRepair"), 1)?;
+    Ok(())
+}
+
+fn set_autostart_entry(exe_path: &Path, enabled: bool) -> std::result::Result<(), String> {
+    if enabled {
+        let quoted = format!("\"{}\"", exe_path.to_string_lossy());
+        set_reg_sz(RUN_KEY, RUN_VALUE, &quoted)?;
+    } else {
+        remove_autostart_entry();
+    }
+    Ok(())
+}
+
+fn remove_autostart_entry() {
+    // SAFETY: Removes only this app's per-user Run entry under HKCU.
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+    }
+}
+
+fn set_reg_sz(subkey: PCWSTR, name: PCWSTR, value: &str) -> std::result::Result<(), String> {
+    let wide = to_wide_str(value);
+    // SAFETY: Writes a null-terminated UTF-16 REG_SZ value strictly under HKCU.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            REG_SZ.0,
+            Some(wide.as_ptr().cast()),
+            (wide.len() * size_of::<u16>()) as u32,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!(
+            "Registry write failed with Win32 code {}.",
+            status.0
+        ))
+    }
+}
+
+fn set_reg_dword(subkey: PCWSTR, name: PCWSTR, value: u32) -> std::result::Result<(), String> {
+    // SAFETY: Writes a 4-byte REG_DWORD strictly under HKCU.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            REG_DWORD.0,
+            Some((&value as *const u32).cast()),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!(
+            "Registry write failed with Win32 code {}.",
+            status.0
+        ))
+    }
+}
+
+fn read_reg_sz(subkey: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut bytes = 0u32;
+    // SAFETY: Two-step RegGetValueW size query and read into properly sized UTF-16 buffer.
+    unsafe {
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        ) != ERROR_SUCCESS
+            || bytes < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn delete_reg_tree(subkey: PCWSTR) {
+    // SAFETY: Deletes only this application's own HKCU registry subkey.
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+    }
+}
+
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    // SAFETY: SHGetKnownFolderPath allocates a CoTaskMem buffer which we immediately free.
+    unsafe {
+        let raw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = pwstr_to_path(raw);
+        CoTaskMemFree(Some(raw.0.cast()));
+        path
+    }
+}
+
+unsafe fn pwstr_to_path(raw: PWSTR) -> Option<PathBuf> {
+    if raw.0.is_null() {
+        return None;
+    }
+    // SAFETY: raw points to a null-terminated UTF-16 string allocated by Windows Shell.
+    let slice = unsafe {
+        let mut len = 0usize;
+        while *raw.0.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(raw.0, len)
+    };
+    Some(PathBuf::from(std::ffi::OsString::from_wide(slice)))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
+fn to_wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn to_wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}

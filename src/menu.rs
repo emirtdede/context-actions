@@ -1,14 +1,22 @@
 //! Native menus for the toolbar and notification area.
 use super::{REQUESTS, Request, Selection, copy, text};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+};
 use std::time::Instant;
 use windows::{
     Win32::{
         Foundation::*,
         Globalization::GetUserDefaultUILanguage,
+        Graphics::Gdi::{COLOR_WINDOW, GetSysColor},
         System::Registry::*,
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{PCWSTR, w},
 };
@@ -20,6 +28,20 @@ pub(super) const REPLACE_FEEDBACK: u32 = WM_APP + 6;
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(true);
 const DEFAULTS: u32 = 0xFF;
 static PREFERENCES: AtomicU32 = AtomicU32::new(DEFAULTS);
+pub(super) const TRANSFORM_COUNT: usize = text::TRANSFORMS.len();
+const ALL_TRANSFORMS_MASK: u32 = (1_u32 << TRANSFORM_COUNT) - 1;
+static TRANSFORM_MASK: AtomicU32 = AtomicU32::new(ALL_TRANSFORMS_MASK);
+static TRANSFORM_ORDER: Mutex<[u8; TRANSFORM_COUNT]> = Mutex::new(default_transform_order());
+
+const fn default_transform_order() -> [u8; TRANSFORM_COUNT] {
+    let mut order = [0_u8; TRANSFORM_COUNT];
+    let mut i = 0;
+    while i < TRANSFORM_COUNT {
+        order[i] = i as u8;
+        i += 1;
+    }
+    order
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Preference {
@@ -48,13 +70,26 @@ impl Preference {
     }
 
     pub(super) fn get(self) -> usize {
+        let bits = PREFERENCES.load(Relaxed);
+        if matches!(self, Self::Size) {
+            let low = (bits >> 15) & 3;
+            let high = (bits >> 29) & 1;
+            return ((high << 2) | low) as usize;
+        }
         let (shift, mask) = self.field();
-        ((PREFERENCES.load(Relaxed) >> shift) & mask) as usize
+        ((bits >> shift) & mask) as usize
     }
 
     pub(super) fn set(self, choice: usize) {
-        let (shift, mask) = self.field();
         let old = PREFERENCES.load(Relaxed);
+        if matches!(self, Self::Size) {
+            let val = (choice as u32) & 7;
+            let cleared = old & !((3 << 15) | (1 << 29));
+            let next = cleared | ((val & 3) << 15) | (((val >> 2) & 1) << 29);
+            save_preferences(next);
+            return;
+        }
+        let (shift, mask) = self.field();
         save_preferences((old & !(mask << shift)) | ((choice as u32 & mask) << shift));
     }
 }
@@ -107,61 +142,223 @@ pub(super) fn replacement_feedback(hwnd: HWND, copied: bool) {
     };
 }
 
+const TRAY_WHITE_ICO: &[u8] = include_bytes!("../assets/tray-white.ico");
+const TRAY_DARK_ICO: &[u8] = include_bytes!("../assets/tray-dark.ico");
+const APP_ICO: &[u8] = include_bytes!("../assets/app.ico");
+
 thread_local! {
-    static TRAY_ICON: Cell<Option<HICON>> = const { Cell::new(None) };
+    static TRAY_ICON: Cell<Option<(bool, HICON)>> = const { Cell::new(None) };
+    static TITLEBAR_ICON: Cell<Option<(bool, HICON)>> = const { Cell::new(None) };
+    static APP_ICON: Cell<Option<HICON>> = const { Cell::new(None) };
+    static APP_ICON_SMALL: Cell<Option<HICON>> = const { Cell::new(None) };
+}
+
+pub(super) fn is_msix_packaged() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("AppxManifest.xml").is_file()))
+        .unwrap_or(false)
+}
+
+fn high_contrast_light_caption() -> bool {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Standard read-only High Contrast & system window color check.
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&mut hc as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+        {
+            let bg = GetSysColor(COLOR_WINDOW);
+            let r = bg & 0xFF;
+            let g = (bg >> 8) & 0xFF;
+            let b = (bg >> 16) & 0xFF;
+            return (r * 299 + g * 587 + b * 114) / 1000 > 128;
+        }
+    }
+    false
+}
+
+fn light_taskbar() -> bool {
+    read_dword(
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!("SystemUsesLightTheme"),
+    ) == Some(1)
+}
+
+fn select_ico_frame(ico: &[u8], target: i32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if count == 0 || ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let target = target.max(1);
+    let mut best_ge: Option<(i32, &[u8])> = None;
+    let mut largest: Option<(i32, &[u8])> = None;
+    for index in 0..count {
+        let entry = &ico[6 + index * 16..6 + (index + 1) * 16];
+        let dim = match entry[0] {
+            0 => 256,
+            v => i32::from(v),
+        };
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset.checked_add(size)?;
+        if size == 0 || end > ico.len() {
+            continue;
+        }
+        let frame = &ico[offset..end];
+        if dim >= target && best_ge.is_none_or(|(best, _)| dim < best) {
+            best_ge = Some((dim, frame));
+        }
+        if largest.is_none_or(|(best, _)| dim > best) {
+            largest = Some((dim, frame));
+        }
+    }
+    best_ge.or(largest).map(|(_, frame)| frame)
+}
+
+fn load_ico_frame(ico: &[u8], width: i32, height: i32) -> Option<HICON> {
+    let frame = select_ico_frame(ico, width.max(height))?;
+    // SAFETY: The embedded ICO frame slice lives for the entire call to CreateIconFromResourceEx.
+    unsafe { CreateIconFromResourceEx(frame, true, 0x0003_0000, width, height, LR_DEFAULTCOLOR) }
+        .ok()
 }
 
 pub(super) fn tray_icon() -> Option<HICON> {
+    let light = light_taskbar();
     TRAY_ICON.with(|slot| {
+        if let Some((cached_light, icon)) = slot.get() {
+            if cached_light == light {
+                return Some(icon);
+            }
+            // SAFETY: Replacing our owned cached tray HICON after taskbar theme change.
+            let _ = unsafe { DestroyIcon(icon) };
+            slot.set(None);
+        }
+        // SAFETY: Read standard small icon dimensions for the current DPI.
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        let ico = if light { TRAY_DARK_ICO } else { TRAY_WHITE_ICO };
+        let icon = load_ico_frame(ico, w, h)?;
+        slot.set(Some((light, icon)));
+        Some(icon)
+    })
+}
+
+pub(super) fn titlebar_icon() -> Option<HICON> {
+    let light_hc = high_contrast_light_caption();
+    TITLEBAR_ICON.with(|slot| {
+        if let Some((cached_light, icon)) = slot.get() {
+            if cached_light == light_hc {
+                return Some(icon);
+            }
+            // SAFETY: Replacing our owned cached titlebar HICON after High Contrast change.
+            let _ = unsafe { DestroyIcon(icon) };
+            slot.set(None);
+        }
+        // SAFETY: Read standard small icon dimensions for the window caption bar.
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        let ico = if light_hc {
+            TRAY_DARK_ICO
+        } else {
+            TRAY_WHITE_ICO
+        };
+        let icon = load_ico_frame(ico, w, h)?;
+        slot.set(Some((light_hc, icon)));
+        Some(icon)
+    })
+}
+
+pub(super) fn app_icon_small() -> Option<HICON> {
+    APP_ICON_SMALL.with(|slot| {
         if let Some(icon) = slot.get() {
             return Some(icon);
         }
-        // SAFETY: The embedded PNG remains alive for the icon creation call.
-        let icon = unsafe {
-            CreateIconFromResourceEx(
-                include_bytes!("../assets/tray-64.png"),
-                true,
-                0x0003_0000,
-                GetSystemMetrics(SM_CXSMICON),
-                GetSystemMetrics(SM_CYSMICON),
-                LR_DEFAULTCOLOR,
-            )
+        // SAFETY: Read standard small icon dimensions for Task Manager and Shell views.
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        let icon = load_ico_frame(APP_ICO, w, h)?;
+        slot.set(Some(icon));
+        Some(icon)
+    })
+}
+
+pub(super) fn app_icon_large() -> Option<HICON> {
+    APP_ICON.with(|slot| {
+        if let Some(icon) = slot.get() {
+            return Some(icon);
         }
-        .ok()?;
+        // SAFETY: Read standard large icon dimensions for taskbar and Alt+Tab.
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) };
+        let icon = load_ico_frame(APP_ICO, w, h)?;
         slot.set(Some(icon));
         Some(icon)
     })
 }
 
 pub(super) fn release_icon() {
-    if let Some(icon) = TRAY_ICON.with(Cell::take) {
+    if let Some((_, icon)) = TRAY_ICON.with(Cell::take) {
         // SAFETY: The shell icon has already been removed and this is our owned handle.
+        let _ = unsafe { DestroyIcon(icon) };
+    }
+    if let Some((_, icon)) = TITLEBAR_ICON.with(Cell::take) {
+        // SAFETY: Owned icon handle created by this thread.
+        let _ = unsafe { DestroyIcon(icon) };
+    }
+    if let Some(icon) = APP_ICON.with(Cell::take) {
+        // SAFETY: Owned icon handle created by this thread.
+        let _ = unsafe { DestroyIcon(icon) };
+    }
+    if let Some(icon) = APP_ICON_SMALL.with(Cell::take) {
+        // SAFETY: Owned icon handle created by this thread.
         let _ = unsafe { DestroyIcon(icon) };
     }
 }
 
+fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY_EVENT,
+        hIcon: tray_icon().unwrap_or_default(),
+        ..Default::default()
+    };
+    for (target, unit) in data.szTip.iter_mut().zip("Context Actions".encode_utf16()) {
+        *target = unit;
+    }
+    data
+}
+
 pub(super) fn notify_icon(hwnd: HWND, add: bool) {
-    // SAFETY: The structure and shared system icon remain valid throughout Shell_NotifyIconW.
+    let data = build_tray_data(hwnd);
+    // SAFETY: The structure and owned icon remain valid throughout Shell_NotifyIconW.
     unsafe {
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: TRAY_EVENT,
-            hIcon: tray_icon()
-                .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default()),
-            ..Default::default()
-        };
-        for (target, unit) in data.szTip.iter_mut().zip("Context Actions".encode_utf16()) {
-            *target = unit;
-        }
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &data);
+    }
+}
+
+pub(super) fn refresh_tray_icon(hwnd: HWND) {
+    let data = build_tray_data(hwnd);
+    // SAFETY: Updates only this process's tray icon when the Windows taskbar theme changes.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
 pub(super) fn restore_defaults(hwnd: HWND) {
     save_preferences(DEFAULTS);
+    save_transform_mask(ALL_TRANSFORMS_MASK);
+    save_transform_order(default_transform_order());
     ENABLED.store(true, Relaxed);
     if has_startup_entry() {
         toggle_startup(hwnd, true);
@@ -170,6 +367,91 @@ pub(super) fn restore_defaults(hwnd: HWND) {
 
 pub(super) fn toggle_visibility(index: usize) {
     save_preferences(PREFERENCES.load(Relaxed) ^ (1 << index));
+}
+
+pub(super) fn transform_order() -> [u8; TRANSFORM_COUNT] {
+    TRANSFORM_ORDER
+        .lock()
+        .map(|order| *order)
+        .unwrap_or_else(|_| default_transform_order())
+}
+
+pub(super) fn transform_selected(transform_index: usize) -> bool {
+    transform_index < TRANSFORM_COUNT
+        && (TRANSFORM_MASK.load(Relaxed) & (1 << transform_index)) != 0
+}
+
+pub(super) fn selected_transforms() -> Vec<usize> {
+    let mask = TRANSFORM_MASK.load(Relaxed) & ALL_TRANSFORMS_MASK;
+    let order = transform_order();
+    order
+        .into_iter()
+        .map(usize::from)
+        .filter(|&idx| (mask & (1 << idx)) != 0)
+        .collect()
+}
+
+pub(super) fn all_transforms_selected() -> bool {
+    (TRANSFORM_MASK.load(Relaxed) & ALL_TRANSFORMS_MASK) == ALL_TRANSFORMS_MASK
+}
+
+pub(super) fn is_default_transform_order() -> bool {
+    transform_order() == default_transform_order()
+}
+
+pub(super) fn toggle_transform(transform_index: usize) -> bool {
+    if transform_index >= TRANSFORM_COUNT {
+        return false;
+    }
+    let current = TRANSFORM_MASK.load(Relaxed) & ALL_TRANSFORMS_MASK;
+    let bit = 1_u32 << transform_index;
+    save_transform_mask(current ^ bit);
+    true
+}
+
+pub(super) fn move_transform(position: usize, delta: isize) -> Option<usize> {
+    let target = position.checked_add_signed(delta)?;
+    if position >= TRANSFORM_COUNT || target >= TRANSFORM_COUNT || position == target {
+        return None;
+    }
+    let mut order = transform_order();
+    order.swap(position, target);
+    save_transform_order(order);
+    Some(target)
+}
+
+pub(super) fn select_all_transforms() {
+    save_transform_mask(ALL_TRANSFORMS_MASK);
+}
+
+pub(super) fn clear_all_transforms() {
+    save_transform_mask(0);
+}
+
+pub(super) fn reset_transform_order() {
+    save_transform_order(default_transform_order());
+}
+
+fn direct_transform() -> Option<usize> {
+    let selected = selected_transforms();
+    (selected.len() == 1).then(|| selected[0] + 1)
+}
+
+fn validate_transform_order(raw: &[u8]) -> Option<[u8; TRANSFORM_COUNT]> {
+    if raw.len() != TRANSFORM_COUNT {
+        return None;
+    }
+    let mut seen = [false; TRANSFORM_COUNT];
+    let mut order = [0_u8; TRANSFORM_COUNT];
+    for (slot, &val) in order.iter_mut().zip(raw.iter()) {
+        let idx = usize::from(val);
+        if idx >= TRANSFORM_COUNT || seen[idx] {
+            return None;
+        }
+        seen[idx] = true;
+        *slot = val;
+    }
+    Some(order)
 }
 
 const SETTINGS_KEY: PCWSTR = w!(r"Software\Vellium\Context Actions Native");
@@ -181,6 +463,79 @@ pub(super) fn load_settings() {
         PREFERENCES.store(migrate_preferences(value), Relaxed);
     } else if let Some(value @ 0..=2) = read_dword(SETTINGS_KEY, w!("Theme")) {
         PREFERENCES.store(migrate_preferences(DEFAULTS | (value << 8)), Relaxed);
+    }
+    let mask = match read_dword(SETTINGS_KEY, w!("TransformMask")) {
+        Some(raw) => raw & ALL_TRANSFORMS_MASK,
+        None => match Preference::Transform.get() {
+            k if (1..=TRANSFORM_COUNT).contains(&k) => 1_u32 << (k - 1),
+            _ => ALL_TRANSFORMS_MASK,
+        },
+    };
+    TRANSFORM_MASK.store(mask, Relaxed);
+    if let Some(order) = read_transform_order()
+        && let Ok(mut slot) = TRANSFORM_ORDER.lock()
+    {
+        *slot = order;
+    }
+}
+
+fn read_transform_order() -> Option<[u8; TRANSFORM_COUNT]> {
+    let mut buf = [0_u8; TRANSFORM_COUNT];
+    let mut bytes = TRANSFORM_COUNT as u32;
+    // SAFETY: Registry output is bounded to TRANSFORM_COUNT bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            w!("TransformOrder"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    (status == ERROR_SUCCESS && bytes as usize == TRANSFORM_COUNT)
+        .then(|| validate_transform_order(&buf))
+        .flatten()
+}
+
+fn save_transform_mask(mask: u32) {
+    let value = mask & ALL_TRANSFORMS_MASK;
+    TRANSFORM_MASK.store(value, Relaxed);
+    // Keep legacy single-choice preference synced when exactly one transform is active.
+    let legacy = if value.count_ones() == 1 {
+        value.trailing_zeros() as usize + 1
+    } else {
+        0
+    };
+    Preference::Transform.set(legacy);
+    // SAFETY: Only this application's transform selection mask is written to HKCU.
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            w!("TransformMask"),
+            REG_DWORD.0,
+            Some((&value as *const u32).cast()),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn save_transform_order(order: [u8; TRANSFORM_COUNT]) {
+    if let Ok(mut slot) = TRANSFORM_ORDER.lock() {
+        *slot = order;
+    }
+    // SAFETY: Only this application's transform order bytes are written to HKCU.
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_KEY,
+            w!("TransformOrder"),
+            REG_BINARY.0,
+            Some(order.as_ptr().cast()),
+            order.len() as u32,
+        );
     }
 }
 
@@ -316,7 +671,7 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, select
             }
         }
         3 => {
-            let choice = selected.unwrap_or_else(|| Preference::Transform.get());
+            let choice = selected.unwrap_or_else(|| direct_transform().unwrap_or(0));
             if let Some(&(operation, _, _)) =
                 choice.checked_sub(1).and_then(|i| text::TRANSFORMS.get(i))
                 && let Some(result) = text::transform(operation, &text, tr())
@@ -366,6 +721,16 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, select
                         open_browser(hwnd, &url);
                     }
                 }
+                6 => {
+                    let engine = Preference::Search.get();
+                    let id = if engine == 3 { 1 } else { engine + 1 };
+                    if let Some(url) = text::browser_url(id, &text) {
+                        open_browser(hwnd, &url);
+                    }
+                }
+                7 => {
+                    let _ = super::settings::open(hwnd);
+                }
                 _ => {}
             }
         }
@@ -373,19 +738,29 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, select
     }
 }
 
-pub(super) fn panel_items(kind: usize, selection: &Selection) -> Vec<(usize, String)> {
+pub(super) fn panel_items(
+    kind: usize,
+    selection: &Selection,
+    radial: bool,
+) -> Vec<(usize, String)> {
     if kind == 1 && Preference::Search.get() == 3 {
         return [(1, "Google"), (2, "Bing"), (3, "DuckDuckGo")]
             .into_iter()
             .map(|(id, label)| (id, label.into()))
             .collect();
     }
-    if kind == 3 && Preference::Transform.get() == 0 {
+    if kind == 3 {
+        let selected = selected_transforms();
+        if selected.len() <= 1 {
+            return Vec::new();
+        }
         let turkish = tr();
-        return text::TRANSFORMS
-            .iter()
-            .enumerate()
-            .map(|(index, &(_, tr, en))| (index + 1, if turkish { tr } else { en }.into()))
+        return selected
+            .into_iter()
+            .filter_map(|index| {
+                let &(_, tr_label, en_label) = text::TRANSFORMS.get(index)?;
+                Some((index + 1, if turkish { tr_label } else { en_label }.into()))
+            })
             .collect();
     }
     if kind != 4 {
@@ -399,20 +774,32 @@ pub(super) fn panel_items(kind: usize, selection: &Selection) -> Vec<(usize, Str
             en_text.to_owned()
         }
     };
+    let words = text.split_whitespace().count();
+    let chars = text.chars().count();
+    let lines = text.lines().count();
+    if radial {
+        let mut items = vec![(2, label("Düz metin\nkopyala", "Copy plain\ntext"))];
+        if !selected_transforms().is_empty() {
+            items.push((5, label("Dönüştür ›", "Transform ›")));
+        }
+        items.push((3, label("Çevir", "Translate")));
+        items.push((6, label("Ara", "Search")));
+        if safe_link(&text).is_some() {
+            items.push((1, label("Bağlantıyı\naç", "Open\nlink")));
+        }
+        items.push((7, label("Ayarlar", "Settings")));
+        let stats = if tr() {
+            format!("{words} kelime\n{chars} krk · {lines} str")
+        } else {
+            format!("{words} words\n{chars} ch · {lines} ln")
+        };
+        items.push((0, stats));
+        return items;
+    }
     let stats = if tr() {
-        format!(
-            "{} kelime · {} karakter · {} satır",
-            text.split_whitespace().count(),
-            text.chars().count(),
-            text.lines().count()
-        )
+        format!("{words} kelime · {chars} karakter · {lines} satır")
     } else {
-        format!(
-            "{} words · {} characters · {} lines",
-            text.split_whitespace().count(),
-            text.chars().count(),
-            text.lines().count()
-        )
+        format!("{words} words · {chars} characters · {lines} lines")
     };
     let mut items = vec![
         (0, stats),
@@ -421,7 +808,7 @@ pub(super) fn panel_items(kind: usize, selection: &Selection) -> Vec<(usize, Str
     if safe_link(&text).is_some() {
         items.push((1, label("Bağlantıyı aç", "Open link")));
     }
-    if visible(5) {
+    if !visible(5) {
         items.push((3, label("Çevir (internet)", "Translate (online)")));
     }
     items
@@ -440,6 +827,16 @@ fn safe_link(text: &str) -> Option<&str> {
         && !value.contains(['\\', '"', '\''])
         && !value.chars().any(|c| c.is_whitespace() || c.is_control()))
     .then_some(value)
+}
+
+pub(super) fn open_external(hwnd: HWND, url: &str) {
+    if !url.starts_with("https://") && !url.starts_with("mailto:") {
+        return;
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return;
+    }
+    open_browser(hwnd, url);
 }
 
 fn open_browser(hwnd: HWND, url: &str) {
@@ -462,8 +859,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_loads_the_embedded_tray_icon() {
+    fn windows_loads_all_embedded_multi_dpi_icons() {
         assert!(tray_icon().is_some());
+        assert!(titlebar_icon().is_some());
+        assert!(app_icon_small().is_some());
+        assert!(app_icon_large().is_some());
+        for size in [16, 20, 24, 32, 48, 64] {
+            for ico in [TRAY_WHITE_ICO, TRAY_DARK_ICO, APP_ICO] {
+                let icon = load_ico_frame(ico, size, size);
+                assert!(icon.is_some(), "failed to load icon frame for size {size}");
+                // SAFETY: Owned HICON returned by CreateIconFromResourceEx.
+                let _ = unsafe { DestroyIcon(icon.unwrap()) };
+            }
+        }
         release_icon();
     }
 
@@ -484,6 +892,35 @@ mod tests {
             DEFAULTS | (5 << 26)
         );
         assert_eq!(migrate_preferences(DEFAULTS | (7 << 26)), DEFAULTS);
+    }
+
+    #[test]
+    fn size_preference_packs_five_presets_without_disturbing_neighbors() {
+        let base = DEFAULTS | (4 << 26) | (1 << 12) | (2 << 13) | (3 << 17);
+        for size in 0..=4_u32 {
+            let cleared = base & !((3 << 15) | (1 << 29));
+            let packed = cleared | ((size & 3) << 15) | (((size >> 2) & 1) << 29);
+            let decoded = (((packed >> 29) & 1) << 2) | ((packed >> 15) & 3);
+            assert_eq!(decoded, size);
+            assert_eq!((packed >> 26) & 7, 4);
+            assert_eq!((packed >> 12) & 1, 1);
+            assert_eq!((packed >> 13) & 3, 2);
+            assert_eq!((packed >> 17) & 3, 3);
+            assert_eq!(migrate_preferences(packed), packed);
+        }
+    }
+
+    #[test]
+    fn transform_order_validation_rejects_duplicates_and_out_of_range() {
+        let default = default_transform_order();
+        assert_eq!(validate_transform_order(&default), Some(default));
+        let mut swapped = default;
+        swapped.swap(0, 2);
+        assert_eq!(validate_transform_order(&swapped), Some(swapped));
+        let mut dup = default;
+        dup[1] = 0;
+        assert_eq!(validate_transform_order(&dup), None);
+        assert_eq!(validate_transform_order(&default[..5]), None);
     }
 
     #[test]

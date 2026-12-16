@@ -27,6 +27,7 @@ const VISIBLE: Duration = Duration::from_secs(5);
 const IDLE_TIMER: usize = 1;
 const ROW_HEIGHT: i32 = 30;
 const ROWS_PER_PAGE: usize = 7;
+const SUBWHEEL_PAGE_SIZE: usize = 5;
 pub(super) const PANEL_DISMISS: u32 = WM_APP + 7;
 pub(super) const PANEL_CHOICE: u32 = WM_APP + 8;
 
@@ -39,6 +40,34 @@ enum PanelHit {
     Item(usize),
     Previous,
     Next,
+    Back,
+}
+
+struct SubWheelSlot {
+    hit: PanelHit,
+    label: String,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PaginationButton {
+    hit: PanelHit,
+    label: &'static str,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    enabled: bool,
+}
+
+struct PanelPagination {
+    page_text: String,
+    label_left: i32,
+    label_top: i32,
+    label_right: i32,
+    label_height: i32,
+    previous: PaginationButton,
+    next: PaginationButton,
 }
 
 struct Panel {
@@ -52,6 +81,7 @@ struct Panel {
     toolbar_y: i32,
     list_y: i32,
     width: i32,
+    radial_subwheel: bool,
 }
 
 pub(super) fn dismiss_panel_outside(point: POINT) {
@@ -159,7 +189,8 @@ impl Surface {
         let Some(selection) = self.selection.as_ref() else {
             return false;
         };
-        let items = menu::panel_items(kind, selection);
+        let radial = self.is_wheel();
+        let items = menu::panel_items(kind, selection, radial);
         if items.is_empty() {
             return false;
         }
@@ -167,11 +198,16 @@ impl Surface {
             self.close_panel(hwnd);
             return true;
         }
-        self.close_panel(hwnd);
+        let saved_original = self.panel.as_ref().map(|panel| panel.original);
+        if self.panel.is_some() && !radial {
+            self.close_panel(hwnd);
+        }
         // SAFETY: All geometry queries and changes apply to the owned toolbar HWND.
         unsafe {
             let mut original = RECT::default();
-            if GetWindowRect(hwnd, &mut original).is_err() {
+            if let Some(prev) = saved_original {
+                original = prev;
+            } else if GetWindowRect(hwnd, &mut original).is_err() {
                 return false;
             }
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -182,9 +218,58 @@ impl Surface {
             if !GetMonitorInfoW(monitor, &mut info).as_bool() {
                 return false;
             }
-            let (w, h) = self.logical_size();
-            let width = w.max(282);
             let work = info.rcWork;
+            if radial {
+                let paged = items.len() > 8;
+                let page_size = if paged {
+                    SUBWHEEL_PAGE_SIZE
+                } else {
+                    items.len()
+                };
+                let slot_count = if paged { 7 } else { items.len().max(2) };
+                let (_, main_outer) = self.wheel_radii();
+                let (_, sub_outer) = wheel_radii_for(slot_count);
+                let outer_r = main_outer.max(sub_outer);
+                let diameter = (outer_r * 2.0).round() as i32;
+                let pixel_d = self.px(diameter);
+                if pixel_d > work.right - work.left || pixel_d > work.bottom - work.top {
+                    return false;
+                }
+                let orig_cx = (original.left + original.right) / 2;
+                let orig_cy = (original.top + original.bottom) / 2;
+                let x = (orig_cx - pixel_d / 2).clamp(work.left, work.right - pixel_d);
+                let y = (orig_cy - pixel_d / 2).clamp(work.top, work.bottom - pixel_d);
+                self.hover = None;
+                self.pressed = None;
+                self.panel = Some(Panel {
+                    kind,
+                    items,
+                    page: 0,
+                    page_size,
+                    hover: None,
+                    pressed: None,
+                    original,
+                    toolbar_y: 0,
+                    list_y: 0,
+                    width: diameter,
+                    radial_subwheel: true,
+                });
+                PANEL_OWNER.with(|owner| owner.set(Some(hwnd)));
+                self.update_window_frame(hwnd, pixel_d, pixel_d);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    pixel_d,
+                    pixel_d,
+                    SWP_NOACTIVATE,
+                );
+                self.redraw(hwnd);
+                return true;
+            }
+            let (w, h) = self.logical_size();
+            let width = w.max(296);
             let logical_height = (work.bottom - work.top) * 96 / self.dpi;
             let available_rows = ((logical_height - h - 16) / ROW_HEIGHT).max(0) as usize;
             let paged = items.len() > available_rows.min(ROWS_PER_PAGE);
@@ -220,9 +305,10 @@ impl Surface {
                 toolbar_y,
                 list_y,
                 width,
+                radial_subwheel: false,
             });
             PANEL_OWNER.with(|owner| owner.set(Some(hwnd)));
-            SetWindowRgn(hwnd, None, false);
+            self.update_window_frame(hwnd, pixel_width, pixel_height);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -260,73 +346,184 @@ impl Surface {
                 height,
                 SWP_NOACTIVATE,
             );
-            if self.is_wheel() {
-                let region = CreateEllipticRgn(0, 0, width + 1, height + 1);
-                if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), false) == 0 {
-                    let _ = DeleteObject(region.into());
-                }
-            }
+            self.update_window_frame(hwnd, width, height);
         }
         self.deadline = Some(Instant::now() + VISIBLE);
         self.redraw(hwnd);
     }
 
     fn panel_rows(&self) -> impl Iterator<Item = (PanelHit, &str, i32, i32, i32, bool)> + '_ {
-        self.panel.iter().flat_map(|panel| {
-            let start = panel.page * panel.page_size;
-            let rows = panel
-                .items
-                .iter()
-                .skip(start)
-                .take(panel.page_size)
-                .enumerate()
-                .map(move |(index, (id, name))| {
-                    (
-                        PanelHit::Item(index + start),
-                        name.as_str(),
-                        8,
-                        panel.list_y + 8 + index as i32 * ROW_HEIGHT,
-                        panel.width - 16,
-                        *id != 0,
-                    )
-                });
-            let footer = panel.list_y + 8 + panel.page_size as i32 * ROW_HEIGHT;
-            let previous = if menu::tr() {
-                "‹ Önceki"
-            } else {
-                "‹ Previous"
-            };
-            let next = if menu::tr() {
-                "Sonraki ›"
-            } else {
-                "Next ›"
-            };
-            rows.chain(
-                [
-                    (
-                        PanelHit::Previous,
-                        previous,
-                        8,
-                        footer,
-                        panel.width / 2 - 8,
-                        panel.page > 0,
-                    ),
-                    (
-                        PanelHit::Next,
-                        next,
-                        panel.width / 2,
-                        footer,
-                        panel.width / 2 - 8,
-                        start + panel.page_size < panel.items.len(),
-                    ),
-                ]
-                .into_iter()
-                .filter(|row| row.5),
-            )
+        self.panel
+            .iter()
+            .filter(|panel| !panel.radial_subwheel)
+            .flat_map(|panel| {
+                let start = panel.page * panel.page_size;
+                panel
+                    .items
+                    .iter()
+                    .skip(start)
+                    .take(panel.page_size)
+                    .enumerate()
+                    .map(move |(index, (id, name))| {
+                        (
+                            PanelHit::Item(index + start),
+                            name.as_str(),
+                            8,
+                            panel.list_y + 8 + index as i32 * ROW_HEIGHT,
+                            panel.width - 16,
+                            *id != 0,
+                        )
+                    })
+            })
+    }
+
+    fn panel_pagination(&self) -> Option<PanelPagination> {
+        let panel = self.panel.as_ref()?;
+        if panel.radial_subwheel || panel.items.len() <= panel.page_size {
+            return None;
+        }
+        let tr = menu::tr();
+        let btn_w = 88;
+        let btn_h = 24;
+        let gap = 6;
+        let right_pad = 10;
+        let top = panel.list_y + 8 + panel.page_size as i32 * ROW_HEIGHT + 3;
+        let next_left = (panel.width - right_pad - btn_w).max(8);
+        let prev_left = (next_left - gap - btn_w).max(8);
+        let total_pages = panel.items.len().div_ceil(panel.page_size);
+        let next_enabled = (panel.page + 1) * panel.page_size < panel.items.len();
+        Some(PanelPagination {
+            page_text: format!("{} / {total_pages}", panel.page + 1),
+            label_left: 14,
+            label_top: top,
+            label_right: (prev_left - 8).max(14),
+            label_height: btn_h,
+            previous: PaginationButton {
+                hit: PanelHit::Previous,
+                label: if tr { "‹ Önceki" } else { "‹ Previous" },
+                left: prev_left,
+                top,
+                width: btn_w,
+                height: btn_h,
+                enabled: panel.page > 0,
+            },
+            next: PaginationButton {
+                hit: PanelHit::Next,
+                label: if tr { "Sonraki ›" } else { "Next ›" },
+                left: next_left,
+                top,
+                width: btn_w,
+                height: btn_h,
+                enabled: next_enabled,
+            },
         })
     }
 
+    fn subwheel_slots(&self) -> Vec<SubWheelSlot> {
+        let Some(panel) = self.panel.as_ref().filter(|p| p.radial_subwheel) else {
+            return Vec::new();
+        };
+        if panel.items.len() <= 8 {
+            return panel
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, (id, label))| SubWheelSlot {
+                    hit: PanelHit::Item(index),
+                    label: label.clone(),
+                    enabled: *id != 0,
+                })
+                .collect();
+        }
+        let tr = menu::tr();
+        let start = panel.page * panel.page_size;
+        let next_enabled = (panel.page + 1) * panel.page_size < panel.items.len();
+        let make_item = |offset: usize| {
+            let index = start + offset;
+            if let Some((id, label)) = panel.items.get(index) {
+                SubWheelSlot {
+                    hit: PanelHit::Item(index),
+                    label: label.clone(),
+                    enabled: *id != 0,
+                }
+            } else {
+                SubWheelSlot {
+                    hit: PanelHit::Item(usize::MAX),
+                    label: String::new(),
+                    enabled: false,
+                }
+            }
+        };
+        // 7-wedge symmetric paged sub-wheel: 5 items around top/sides,
+        // Sonraki › fixed at bottom-right (index 3) and ‹ Önceki fixed at bottom-left (index 4).
+        vec![
+            make_item(0),
+            make_item(1),
+            make_item(2),
+            SubWheelSlot {
+                hit: PanelHit::Next,
+                label: if tr { "Sonraki ›" } else { "Next ›" }.into(),
+                enabled: next_enabled,
+            },
+            SubWheelSlot {
+                hit: PanelHit::Previous,
+                label: if tr { "‹ Önceki" } else { "‹ Previous" }.into(),
+                enabled: panel.page > 0,
+            },
+            make_item(3),
+            make_item(4),
+        ]
+    }
+
+    fn subwheel_page_text(&self) -> Option<String> {
+        let panel = self.panel.as_ref().filter(|p| p.radial_subwheel)?;
+        if panel.items.len() <= 8 {
+            return None;
+        }
+        let total = panel.items.len().div_ceil(panel.page_size);
+        Some(format!("{} / {total}", panel.page + 1))
+    }
+
     fn panel_hit(&self, x: i32, y: i32) -> Option<PanelHit> {
+        if self.is_radial_subwheel() {
+            let slots = self.subwheel_slots();
+            if slots.is_empty() {
+                return None;
+            }
+            let (inner_r, outer_r) = self.active_wheel_radii();
+            let scale = f64::from(self.dpi) / 96.0;
+            let cx = f64::from(outer_r) * scale;
+            let cy = f64::from(outer_r) * scale;
+            let dx = f64::from(x) - cx;
+            let dy = f64::from(y) - cy;
+            let dist = dx.hypot(dy);
+            let inner_px = f64::from(inner_r) * scale;
+            let outer_px = f64::from(outer_r) * scale;
+            if dist <= inner_px {
+                return Some(PanelHit::Back);
+            }
+            if dist > outer_px {
+                return None;
+            }
+            let count = slots.len();
+            let step = std::f64::consts::TAU / count as f64;
+            let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
+            let index = (((angle + step * 0.5).rem_euclid(std::f64::consts::TAU)) / step).floor()
+                as usize
+                % count;
+            let slot = slots.get(index)?;
+            return slot.enabled.then_some(slot.hit);
+        }
+        if let Some(pager) = self.panel_pagination() {
+            for button in [pager.previous, pager.next] {
+                if button.enabled
+                    && (self.px(button.left)..self.px(button.left + button.width)).contains(&x)
+                    && (self.px(button.top)..self.px(button.top + button.height)).contains(&y)
+                {
+                    return Some(button.hit);
+                }
+            }
+        }
         self.panel_rows()
             .find_map(|(hit, _, left, top, width, enabled)| {
                 (enabled
@@ -334,6 +531,24 @@ impl Surface {
                     && (self.px(top)..self.px(top + ROW_HEIGHT)).contains(&y))
                 .then_some(hit)
             })
+    }
+
+    pub(super) fn nchit(&self, hwnd: HWND, lp: LPARAM) -> Option<LRESULT> {
+        if !self.is_circular() {
+            return None;
+        }
+        let mut pt = POINT {
+            x: i32::from((lp.0 & 0xffff) as i16),
+            y: i32::from(((lp.0 >> 16) & 0xffff) as i16),
+        };
+        // SAFETY: Convert screen cursor coordinate into this owned window's client space.
+        if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+            return None;
+        }
+        let (_, outer_r) = self.active_wheel_radii();
+        let center = f64::from(outer_r) * f64::from(self.dpi) / 96.0;
+        let dist = (f64::from(pt.x) - center).hypot(f64::from(pt.y) - center);
+        (dist > center).then_some(LRESULT(HTTRANSPARENT as isize))
     }
 
     pub(super) fn take_for_menu(&mut self, hwnd: HWND) -> Option<Selection> {
@@ -388,11 +603,12 @@ impl Surface {
             use menu::Preference;
             self.radial = Preference::Layout.get() == 1;
             self.content = Preference::Content.get();
-            self.dpi = dpi as i32 * [100, 85, 115, 130][Preference::Size.get()] / 100;
+            self.dpi = dpi as i32 * [100, 85, 115, 130, 72][Preference::Size.get().min(4)] / 100;
             self.actions.clear();
             self.enabled.clear();
             let has_text = !selection.text.is_empty();
             let has_clipboard_text = IsClipboardFormatAvailable(13).is_ok();
+            let has_transforms = !menu::selected_transforms().is_empty();
             let candidates = if has_text {
                 &ACTIONS[..]
             } else {
@@ -400,9 +616,14 @@ impl Surface {
             };
             for (index, action) in candidates.iter().copied().enumerate() {
                 if !menu::visible(index)
-                    || (action == Action::Translate && menu::visible(7))
                     || (selection.protected && !matches!(action, Action::Paste | Action::Delete))
                 {
+                    continue;
+                }
+                if action == Action::Transform && !has_transforms {
+                    if has_text {
+                        self.actions.push(action);
+                    }
                     continue;
                 }
                 if action_available(action, has_text, selection.editable, has_clipboard_text)
@@ -440,31 +661,8 @@ impl Surface {
             self.deadline = Some(Instant::now() + VISIBLE);
             self.selection = Some(selection);
             self.theme_changed(hwnd);
-            let region = if self.is_wheel() {
-                CreateEllipticRgn(0, 0, width + 1, height + 1)
-            } else {
-                HRGN::default()
-            };
-            if SetWindowRgn(hwnd, (!region.is_invalid()).then_some(region), false) == 0
-                && !region.is_invalid()
-            {
-                let _ = DeleteObject(region.into());
-            }
+            self.update_window_frame(hwnd, width, height);
             let opening = !IsWindowVisible(hwnd).as_bool();
-            let mut animation_enabled = windows::core::BOOL(0);
-            if opening
-                && let Some(glass) = self.glass.get_mut().as_ref()
-                && SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    Some((&mut animation_enabled as *mut windows::core::BOOL).cast()),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok()
-                && animation_enabled.as_bool()
-            {
-                let _ = glass.animate_open();
-            }
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -472,10 +670,28 @@ impl Surface {
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
-            let _ = SetTimer(Some(hwnd), IDLE_TIMER, 100, None);
+            // Draw into the resized DirectComposition surface before making the popup visible so
+            // transitioning from a smaller to a larger wheel never flashes a stale frame.
             self.redraw(hwnd);
+            if opening {
+                let mut animation_enabled = windows::core::BOOL(0);
+                if let Some(glass) = self.glass.get_mut().as_ref()
+                    && SystemParametersInfoW(
+                        SPI_GETCLIENTAREAANIMATION,
+                        0,
+                        Some((&mut animation_enabled as *mut windows::core::BOOL).cast()),
+                        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                    )
+                    .is_ok()
+                    && animation_enabled.as_bool()
+                {
+                    let _ = glass.animate_open();
+                }
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = SetTimer(Some(hwnd), IDLE_TIMER, 100, None);
         }
     }
 
@@ -538,27 +754,64 @@ impl Surface {
                     }
                 }
                 WM_LBUTTONUP => {
-                    if let Some(panel) = self.panel.as_mut()
-                        && let Some(row) =
-                            panel.pressed.take().filter(|row| Some(*row) == panel_hit)
-                    {
+                    let panel_action = self.panel.as_mut().and_then(|panel| {
+                        let row = panel.pressed.take().filter(|row| Some(*row) == panel_hit)?;
+                        Some((panel.kind, row))
+                    });
+                    if let Some((kind, row)) = panel_action {
                         match row {
+                            PanelHit::Back => {
+                                self.close_panel(hwnd);
+                            }
                             PanelHit::Item(index) => {
-                                let _ = PostMessageW(
-                                    Some(hwnd),
-                                    PANEL_CHOICE,
-                                    WPARAM(panel.kind),
-                                    LPARAM(panel.items[index].0 as isize),
-                                );
+                                let item_id = self
+                                    .panel
+                                    .as_ref()
+                                    .and_then(|p| p.items.get(index))
+                                    .map_or(0, |&(id, _)| id);
+                                if kind == 4 && item_id == 5 {
+                                    if menu::selected_transforms().len() > 1 {
+                                        let _ = self.open_panel(hwnd, 3);
+                                    } else {
+                                        let _ = PostMessageW(
+                                            Some(hwnd),
+                                            PANEL_CHOICE,
+                                            WPARAM(3),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                } else if kind == 4 && item_id == 6 {
+                                    if menu::Preference::Search.get() == 3 {
+                                        let _ = self.open_panel(hwnd, 1);
+                                    } else {
+                                        let _ = PostMessageW(
+                                            Some(hwnd),
+                                            PANEL_CHOICE,
+                                            WPARAM(4),
+                                            LPARAM(6),
+                                        );
+                                    }
+                                } else if item_id != 0 {
+                                    let _ = PostMessageW(
+                                        Some(hwnd),
+                                        PANEL_CHOICE,
+                                        WPARAM(kind),
+                                        LPARAM(item_id as isize),
+                                    );
+                                }
                             }
                             PanelHit::Previous => {
-                                panel.page -= 1;
-                                panel.hover = None;
+                                if let Some(panel) = self.panel.as_mut() {
+                                    panel.page = panel.page.saturating_sub(1);
+                                    panel.hover = None;
+                                }
                                 self.redraw(hwnd);
                             }
                             PanelHit::Next => {
-                                panel.page += 1;
-                                panel.hover = None;
+                                if let Some(panel) = self.panel.as_mut() {
+                                    panel.page += 1;
+                                    panel.hover = None;
+                                }
                                 self.redraw(hwnd);
                             }
                         }
@@ -629,25 +882,76 @@ impl Surface {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 i32::from(!self.high_contrast && !self.light),
             );
-            let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
             let theme = menu::Preference::Theme.get();
             let transparency = !self.high_contrast && glass::transparency_enabled();
-            let enabled = transparency && theme == 0;
-            if enabled && !self.attempted_glass {
+            // The popup is created with WS_EX_NOREDIRECTIONBITMAP so DWM never allocates a GDI
+            // redirection bitmap behind the circular wheel; Composition handles every theme,
+            // including High Contrast and WARP software fallback.
+            if !self.attempted_glass {
                 self.attempted_glass = true;
                 *self.glass.get_mut() = glass::Glass::new(hwnd).ok();
-            } else if !enabled {
-                self.attempted_glass = false;
-                if let Some(surface) = self.glass.get_mut().take() {
-                    surface.detach(hwnd);
-                }
             }
-            let material = match (transparency, theme) {
-                (true, 3) => DWMSBT_MAINWINDOW,
-                (true, 4) => DWMSBT_TRANSIENTWINDOW,
-                _ => DWMSBT_NONE,
+            let using_comp = self.glass.get_mut().is_some();
+            let material = if using_comp {
+                DWMSBT_NONE
+            } else {
+                match (transparency, theme) {
+                    (true, 3) => DWMSBT_MAINWINDOW,
+                    (true, 4) => DWMSBT_TRANSIENTWINDOW,
+                    _ => DWMSBT_NONE,
+                }
             };
-            self.system_backdrop = apply_backdrop(hwnd, material);
+            let margins = if using_comp {
+                MARGINS::default()
+            } else {
+                MARGINS {
+                    cxLeftWidth: -1,
+                    ..Default::default()
+                }
+            };
+            self.system_backdrop = apply_backdrop(hwnd, material, margins);
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                self.update_window_frame(hwnd, rect.right - rect.left, rect.bottom - rect.top);
+            }
+        }
+    }
+
+    fn update_window_frame(&self, hwnd: HWND, width: i32, height: i32) {
+        let using_comp = self.glass.try_borrow().is_ok_and(|g| g.is_some());
+        let circular = self.is_circular();
+        // SAFETY: Updates DWM frame attributes and region solely on our owned popup HWND.
+        unsafe {
+            let corner = if circular {
+                DWMWCP_DONOTROUND.0
+            } else {
+                DWMWCP_ROUND.0
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            let border: u32 = if using_comp || circular {
+                DWMWA_COLOR_NONE
+            } else {
+                DWMWA_COLOR_DEFAULT
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            if !using_comp && circular && width > 0 && height > 0 {
+                let region = CreateEllipticRgn(0, 0, width + 1, height + 1);
+                if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), false) == 0 {
+                    let _ = DeleteObject(region.into());
+                }
+            } else {
+                SetWindowRgn(hwnd, None, false);
+            }
         }
     }
 
@@ -665,7 +969,7 @@ impl Surface {
                     return;
                 }
                 if let Some(surface) = glass.take() {
-                    surface.detach(hwnd);
+                    surface.detach();
                 }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -681,6 +985,13 @@ impl Surface {
                 .glass
                 .try_borrow()
                 .is_ok_and(|surface| surface.is_some())
+            {
+                let _ = EndPaint(hwnd, &paint);
+                return;
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client).is_ok()
+                && glass::draw_dc(dc, self, client, menu::tr())
             {
                 let _ = EndPaint(hwnd, &paint);
                 return;
@@ -726,6 +1037,115 @@ impl Surface {
             let old_font = SelectObject(dc, font.into());
             let _ = SetBkMode(dc, TRANSPARENT);
             let tr = menu::tr();
+            let wheel_mode = self.is_wheel();
+            if wheel_mode {
+                let (inner_r, outer_r) = self.wheel_radii();
+                let (cx_f, cy_f) = self.wheel_center();
+                let cx = self.px(cx_f.round() as i32);
+                let cy = self.px(cy_f.round() as i32);
+                let inner_px = self.px(inner_r.round() as i32);
+                let outer_px = self.px(outer_r.round() as i32);
+                let divider_color = if self.high_contrast {
+                    COLORREF(GetSysColor(COLOR_WINDOWTEXT))
+                } else if light {
+                    rgb(210, 215, 224)
+                } else {
+                    rgb(72, 78, 90)
+                };
+                if let Some(hovered) = self.hover
+                    && let Some(index) = self.actions.iter().position(|&item| item == hovered)
+                {
+                    let count = self.actions.len() as f64;
+                    let step = std::f64::consts::TAU / count;
+                    let start = -std::f64::consts::FRAC_PI_2 + (index as f64 - 0.5) * step;
+                    let end = start + step;
+                    let hover_color = if self.high_contrast {
+                        COLORREF(GetSysColor(COLOR_HIGHLIGHT))
+                    } else if light {
+                        rgb(220, 232, 248)
+                    } else {
+                        rgb(52, 66, 88)
+                    };
+                    let _ = SetDCBrushColor(dc, hover_color);
+                    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                    // GDI Pie winds counter-clockwise from radial1 to radial2.
+                    let x1 = cx + (end.cos() * f64::from(outer_px)).round() as i32;
+                    let y1 = cy + (end.sin() * f64::from(outer_px)).round() as i32;
+                    let x2 = cx + (start.cos() * f64::from(outer_px)).round() as i32;
+                    let y2 = cy + (start.sin() * f64::from(outer_px)).round() as i32;
+                    let _ = Pie(
+                        dc,
+                        cx - outer_px,
+                        cy - outer_px,
+                        cx + outer_px,
+                        cy + outer_px,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                    );
+                    let _ = SelectObject(dc, old_pen);
+                }
+                let pen = CreatePen(PS_SOLID, self.px(2).max(1), divider_color);
+                let old_pen = SelectObject(dc, pen.into());
+                let count = self.actions.len();
+                for index in 0..count {
+                    let angle = -std::f64::consts::FRAC_PI_2
+                        + (index as f64 - 0.5) * std::f64::consts::TAU / count as f64;
+                    let (sin, cos) = angle.sin_cos();
+                    let _ = MoveToEx(
+                        dc,
+                        cx + (cos * f64::from(inner_px)).round() as i32,
+                        cy + (sin * f64::from(inner_px)).round() as i32,
+                        None,
+                    );
+                    let _ = LineTo(
+                        dc,
+                        cx + (cos * f64::from(outer_px)).round() as i32,
+                        cy + (sin * f64::from(outer_px)).round() as i32,
+                    );
+                }
+                let hub_fill = if self.high_contrast {
+                    COLORREF(GetSysColor(COLOR_WINDOW))
+                } else if self.system_backdrop {
+                    COLORREF(0)
+                } else if light {
+                    rgb(245, 247, 250)
+                } else {
+                    rgb(22, 24, 30)
+                };
+                let _ = SetDCBrushColor(dc, hub_fill);
+                let _ = Ellipse(
+                    dc,
+                    cx - inner_px,
+                    cy - inner_px,
+                    cx + inner_px,
+                    cy + inner_px,
+                );
+                let _ = SelectObject(dc, old_pen);
+                let _ = DeleteObject(pen.into());
+                if let Some(active) = self
+                    .hover
+                    .or_else(|| self.copied_until.is_some().then_some(Action::Copy))
+                {
+                    let confirmed = active == Action::Copy && self.copied_until.is_some();
+                    let _ = SetTextColor(dc, text_color);
+                    let mut hub_label: Vec<_> =
+                        active.label(tr, confirmed).encode_utf16().collect();
+                    let mut hub_rect = RECT {
+                        left: cx - inner_px + self.px(4),
+                        top: cy - inner_px + self.px(4),
+                        right: cx + inner_px - self.px(4),
+                        bottom: cy + inner_px - self.px(4),
+                    };
+                    DrawTextW(
+                        dc,
+                        &mut hub_label,
+                        &mut hub_rect,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+            }
             for (index, action) in self.actions.iter().copied().enumerate() {
                 let (left, top) = self.cell(index);
                 let right = self.px(left + 76);
@@ -739,28 +1159,30 @@ impl Surface {
                     rgb(154, 155, 163)
                 };
                 if self.hover == Some(action) && !confirmed {
-                    let color = if self.high_contrast {
+                    if self.high_contrast {
                         ink = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
-                        COLORREF(GetSysColor(COLOR_HIGHLIGHT))
-                    } else {
-                        if light {
+                    }
+                    if !wheel_mode {
+                        let color = if self.high_contrast {
+                            COLORREF(GetSysColor(COLOR_HIGHLIGHT))
+                        } else if light {
                             rgb(224, 230, 235)
                         } else {
                             rgb(53, 56, 64)
-                        }
-                    };
-                    let _ = SetDCBrushColor(dc, color);
-                    let old = SelectObject(dc, GetStockObject(NULL_PEN));
-                    let _ = RoundRect(
-                        dc,
-                        left + self.px(2),
-                        top + self.px(5),
-                        right - self.px(2),
-                        top + self.px(59),
-                        self.px(17),
-                        self.px(17),
-                    );
-                    let _ = SelectObject(dc, old);
+                        };
+                        let _ = SetDCBrushColor(dc, color);
+                        let old = SelectObject(dc, GetStockObject(NULL_PEN));
+                        let _ = RoundRect(
+                            dc,
+                            left + self.px(2),
+                            top + self.px(5),
+                            right - self.px(2),
+                            top + self.px(59),
+                            self.px(17),
+                            self.px(17),
+                        );
+                        let _ = SelectObject(dc, old);
+                    }
                 }
                 if confirmed && !self.high_contrast {
                     ink = if light {
@@ -874,15 +1296,69 @@ impl Surface {
         self.radial && self.actions.len() > 1
     }
 
-    fn wheel_radius(&self) -> i32 {
-        // Adjacent cells have at least 102 DIP between their centers.
-        let angle = std::f64::consts::PI / self.actions.len() as f64;
-        (51.0 / angle.sin()).ceil() as i32
+    fn is_radial_subwheel(&self) -> bool {
+        self.panel
+            .as_ref()
+            .is_some_and(|panel| panel.radial_subwheel)
+    }
+
+    fn is_circular(&self) -> bool {
+        self.is_wheel()
+            && self
+                .panel
+                .as_ref()
+                .is_none_or(|panel| panel.radial_subwheel)
+    }
+
+    fn wheel_radii(&self) -> (f32, f32) {
+        wheel_radii_for(self.actions.len())
+    }
+
+    fn active_wheel_radii(&self) -> (f32, f32) {
+        let (main_in, main_out) = self.wheel_radii();
+        if let Some(panel) = self.panel.as_ref().filter(|p| p.radial_subwheel) {
+            let slots = if panel.items.len() > 8 {
+                7
+            } else {
+                panel.items.len().max(2)
+            };
+            let (_, sub_out) = wheel_radii_for(slots);
+            let outer_r = main_out.max(sub_out);
+            let inner_r = (outer_r * 0.33).round();
+            (inner_r, outer_r)
+        } else {
+            (main_in, main_out)
+        }
+    }
+
+    fn wheel_center(&self) -> (f32, f32) {
+        let (_, outer_r) = self.active_wheel_radii();
+        (outer_r, outer_r)
+    }
+
+    fn panel_action(&self) -> Option<Action> {
+        self.panel.as_ref().and_then(|panel| match panel.kind {
+            1 => Some(Action::Search),
+            2 => Some(Action::Translate),
+            3 => Some(Action::Transform),
+            4 => Some(Action::More),
+            _ => None,
+        })
+    }
+
+    fn panel_divider_y(&self) -> Option<f32> {
+        let panel = self.panel.as_ref().filter(|p| !p.radial_subwheel)?;
+        Some(if panel.list_y > panel.toolbar_y {
+            panel.list_y as f32 + 0.5
+        } else {
+            panel.toolbar_y as f32 - 0.5
+        })
     }
 
     fn logical_size(&self) -> (i32, i32) {
         if self.is_wheel() {
-            let diameter = 2 * (self.wheel_radius() + 54);
+            let (_, outer_r) = self.wheel_radii();
+            let diameter = (outer_r * 2.0).round() as i32;
             (diameter, diameter)
         } else {
             (16 + 76 * self.actions.len() as i32, 64)
@@ -897,17 +1373,42 @@ impl Surface {
             );
         }
         let angle = std::f64::consts::TAU * index as f64 / self.actions.len() as f64;
-        let radius = self.wheel_radius();
-        let center = radius + 54;
+        let (inner_r, outer_r) = self.wheel_radii();
+        let radius = f64::from(inner_r + (outer_r - inner_r) * 0.54);
+        let (cx, cy) = self.wheel_center();
         let (sin, cos) = angle.sin_cos();
         (
-            center + (sin * f64::from(radius)).round() as i32 - 38,
-            center - (cos * f64::from(radius)).round() as i32 - 32
-                + self.panel.as_ref().map_or(0, |p| p.toolbar_y),
+            (f64::from(cx) + sin * radius).round() as i32 - 38,
+            (f64::from(cy) - cos * radius).round() as i32 - 31,
         )
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Action> {
+        if self.is_radial_subwheel() {
+            return None;
+        }
+        if self.is_wheel() {
+            let (inner_r, outer_r) = self.wheel_radii();
+            let (cx_f, cy_f) = self.wheel_center();
+            let cx = f64::from(cx_f) * f64::from(self.dpi) / 96.0;
+            let cy = f64::from(cy_f) * f64::from(self.dpi) / 96.0;
+            let dx = f64::from(x) - cx;
+            let dy = f64::from(y) - cy;
+            let dist = dx.hypot(dy);
+            let inner_px = f64::from(inner_r) * f64::from(self.dpi) / 96.0;
+            let outer_px = f64::from(outer_r) * f64::from(self.dpi) / 96.0;
+            if dist < inner_px || dist > outer_px {
+                return None;
+            }
+            let count = self.actions.len();
+            let step = std::f64::consts::TAU / count as f64;
+            let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU);
+            let index = (((angle + step * 0.5).rem_euclid(std::f64::consts::TAU)) / step).floor()
+                as usize
+                % count;
+            let action = *self.actions.get(index)?;
+            return self.enabled.contains(&action).then_some(action);
+        }
         self.actions
             .iter()
             .copied()
@@ -927,7 +1428,8 @@ impl Surface {
 
     fn hide(&mut self, hwnd: HWND) {
         self.selection = None;
-        self.close_panel(hwnd);
+        self.panel = None;
+        PANEL_OWNER.with(|owner| owner.set(None));
         self.deadline = None;
         self.copied_until = None;
         // SAFETY: The timer and window are owned by this UI thread.
@@ -936,6 +1438,15 @@ impl Surface {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+fn wheel_radii_for(count: usize) -> (f32, f32) {
+    let count = count.max(2) as f64;
+    let angle = std::f64::consts::PI / count;
+    let mid_r = ((42.0 / angle.sin()).ceil() as f32).max(74.0);
+    let outer_r = (mid_r / 0.68).round();
+    let inner_r = (outer_r * 0.33).round();
+    (inner_r, outer_r)
 }
 
 fn action_available(action: Action, has_text: bool, editable: bool, clipboard_text: bool) -> bool {
@@ -958,7 +1469,11 @@ pub(super) fn solid_background(theme: usize, light: bool) -> COLORREF {
     }
 }
 
-pub(super) fn apply_backdrop(hwnd: HWND, material: DWM_SYSTEMBACKDROP_TYPE) -> bool {
+pub(super) fn apply_backdrop(
+    hwnd: HWND,
+    material: DWM_SYSTEMBACKDROP_TYPE,
+    margins: MARGINS,
+) -> bool {
     // SAFETY: Only the supplied app window is updated, with correctly sized DWM arguments.
     unsafe {
         let set = |value: DWM_SYSTEMBACKDROP_TYPE| {
@@ -971,14 +1486,7 @@ pub(super) fn apply_backdrop(hwnd: HWND, material: DWM_SYSTEMBACKDROP_TYPE) -> b
         };
         if material != DWMSBT_NONE
             && set(material).is_ok()
-            && DwmExtendFrameIntoClientArea(
-                hwnd,
-                &MARGINS {
-                    cxLeftWidth: -1,
-                    ..Default::default()
-                },
-            )
-            .is_ok()
+            && DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok()
         {
             return true;
         }
@@ -1014,7 +1522,7 @@ pub(super) fn draw_icon(
     }
 }
 
-fn icon_paths(action: Action, confirmed: bool) -> &'static [&'static [(i32, i32)]] {
+pub(super) fn icon_paths(action: Action, confirmed: bool) -> &'static [&'static [(i32, i32)]] {
     match (action, confirmed) {
         (_, true) => &[&[(3, 10), (8, 15), (17, 5)]],
         (Action::Cut, _) => &[
@@ -1169,14 +1677,38 @@ mod tests {
             original: RECT::default(),
             toolbar_y: 0,
             list_y: 64,
-            width: 282,
+            width: 296,
+            radial_subwheel: false,
         });
         assert!(surface.hit(110, 20) == Some(Action::Transform));
         assert!(surface.panel_hit(15, 75) == Some(PanelHit::Item(0)));
-        assert!(surface.panel_hit(180, 286) == Some(PanelHit::Next));
+        let pager = surface.panel_pagination().expect("paged");
+        assert_eq!(pager.previous.width, pager.next.width);
+        assert!(!pager.previous.enabled);
+        assert!(pager.next.enabled);
+        assert!(pager.previous.left > 100);
+        assert!(
+            surface
+                .panel_hit(pager.previous.left + 10, pager.previous.top + 10)
+                .is_none()
+        );
+        assert!(
+            surface.panel_hit(pager.next.left + 10, pager.next.top + 10) == Some(PanelHit::Next)
+        );
         surface.panel.as_mut().unwrap().page = 1;
+        let pager2 = surface.panel_pagination().expect("paged");
+        assert!(pager2.previous.enabled);
+        assert!(!pager2.next.enabled);
         assert!(surface.panel_hit(15, 75) == Some(PanelHit::Item(7)));
-        assert!(surface.panel_hit(180, 286).is_none());
+        assert!(
+            surface.panel_hit(pager2.previous.left + 10, pager2.previous.top + 10)
+                == Some(PanelHit::Previous)
+        );
+        assert!(
+            surface
+                .panel_hit(pager2.next.left + 10, pager2.next.top + 10)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1216,9 +1748,66 @@ mod tests {
         assert_eq!(width, height);
         for (index, action) in ACTIONS.into_iter().enumerate() {
             let (left, top) = surface.cell(index);
-            assert!(surface.hit(left + 38, top + 32) == Some(action));
+            assert!(surface.hit(left + 38, top + 31) == Some(action));
         }
         assert!(surface.hit(width / 2, height / 2).is_none());
+    }
+
+    #[test]
+    fn radial_subwheel_opens_pure_circular_second_wheel_without_box() {
+        let mut surface = Surface::new();
+        surface.radial = true;
+        surface.actions = ACTIONS.to_vec();
+        surface.enabled = surface.actions.clone();
+        let (w, _) = surface.logical_size();
+        surface.panel = Some(Panel {
+            kind: 4,
+            items: vec![
+                (2, "Düz metin\nkopyala".into()),
+                (5, "Dönüştür ›".into()),
+                (3, "Çevir".into()),
+                (6, "Ara".into()),
+                (7, "Ayarlar".into()),
+                (0, "2 kelime\n13 krk · 1 str".into()),
+            ],
+            page: 0,
+            page_size: 6,
+            hover: None,
+            pressed: None,
+            original: RECT::default(),
+            toolbar_y: 0,
+            list_y: 0,
+            width: w,
+            radial_subwheel: true,
+        });
+        assert!(surface.is_circular());
+        assert!(surface.is_radial_subwheel());
+        assert!(surface.panel_divider_y().is_none());
+        assert!(surface.panel_pagination().is_none());
+        let (inner_r, outer_r) = surface.active_wheel_radii();
+        let cx = outer_r.round() as i32;
+        let cy = outer_r.round() as i32;
+        // Center hub returns Back, main wheel hits are suppressed.
+        assert!(
+            surface
+                .hit(cx, cy - ((inner_r + outer_r) * 0.5) as i32)
+                .is_none()
+        );
+        assert!(surface.panel_hit(cx, cy) == Some(PanelHit::Back));
+        // Top slice (12 o'clock) hits item 0 ("Düz metin kopyala").
+        assert!(
+            surface.panel_hit(cx, cy - ((inner_r + outer_r) * 0.5) as i32)
+                == Some(PanelHit::Item(0))
+        );
+        // Paged 27-item Transform sub-wheel keeps 7 symmetric wedges with fixed Prev/Next.
+        surface.panel.as_mut().unwrap().kind = 3;
+        surface.panel.as_mut().unwrap().items = (1..=27).map(|i| (i, format!("T{i}"))).collect();
+        surface.panel.as_mut().unwrap().page_size = SUBWHEEL_PAGE_SIZE;
+        let slots = surface.subwheel_slots();
+        assert_eq!(slots.len(), 7);
+        assert!(slots[3].hit == PanelHit::Next && slots[3].enabled);
+        assert!(slots[4].hit == PanelHit::Previous && !slots[4].enabled);
+        assert_eq!(surface.subwheel_page_text().as_deref(), Some("1 / 6"));
     }
 
     #[test]

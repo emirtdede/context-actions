@@ -47,10 +47,13 @@ fn enqueue(source: HWND, allow_caret: bool) {
     }
 }
 
+mod about;
+mod installer;
 mod menu;
 mod settings;
 mod text;
 mod toolbar;
+mod transform_picker;
 
 use toolbar::{Action, Surface};
 
@@ -92,24 +95,29 @@ thread_local! {
 // All Win32 calls use handles from the current Windows session. The UI and COM
 // worker own their respective resources; only integer window identities cross threads.
 fn main() -> windows::core::Result<()> {
+    if let Some((mode, initial_dir)) = installer::parse_cli_mode() {
+        return installer::run(mode, initial_dir);
+    }
     menu::load_settings();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = w!("ContextActionsNativeToolbar");
-        let definition = WNDCLASSW {
+        let definition = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             lpszClassName: class,
-
+            hIcon: menu::app_icon_large().unwrap_or_default(),
+            hIconSm: menu::app_icon_small().unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
-        if RegisterClassW(&definition) == 0 {
+        if RegisterClassExW(&definition) == 0 {
             return Err(windows::core::Error::from_thread());
         }
         let popup = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             class,
             w!("Context Actions"),
             WS_POPUP,
@@ -597,6 +605,17 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
     // SAFETY: The window procedure handles only messages for the window we created.
     unsafe {
         match message {
+            WM_NCHITTEST => {
+                if let Some(hit) = ACTIVE.with(|active| {
+                    active
+                        .try_borrow()
+                        .ok()
+                        .and_then(|toolbar| toolbar.nchit(hwnd, lp))
+                }) {
+                    return hit;
+                }
+                DefWindowProcW(hwnd, message, wp, lp)
+            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_HOTKEY if wp.0 == HOTKEY_SHOW as usize => {
                 enqueue(GetForegroundWindow(), true);
@@ -681,6 +700,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+                menu::refresh_tray_icon(hwnd);
                 ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
                 LRESULT(0)
             }
