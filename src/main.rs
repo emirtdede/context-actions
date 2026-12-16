@@ -69,9 +69,8 @@ struct InstanceGuard(HANDLE);
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: Releases and closes the named session mutex created by this process.
+            // SAFETY: Closes the named session mutex handle created by this process.
             unsafe {
-                let _ = ReleaseMutex(self.0);
                 let _ = CloseHandle(self.0);
             }
         }
@@ -81,14 +80,23 @@ impl Drop for InstanceGuard {
 fn acquire_single_instance(name: PCWSTR) -> Option<InstanceGuard> {
     // SAFETY: Creates or opens a session-scoped named mutex for single-instance enforcement.
     unsafe {
-        let Ok(handle) = CreateMutexW(None, false, name) else {
-            return Some(InstanceGuard(HANDLE::default()));
-        };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
-            return None;
+        match CreateMutexW(None, false, name) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(InstanceGuard(handle))
+            }
+            Err(err) => {
+                // ERROR_ACCESS_DENIED indicates another (e.g. elevated) instance already owns the mutex.
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    None
+                } else {
+                    Some(InstanceGuard(HANDLE::default()))
+                }
+            }
         }
-        Some(InstanceGuard(handle))
     }
 }
 
@@ -252,6 +260,7 @@ const DEFER_DISPLAY: u32 = 1 << 1;
 const DEFER_REFRESH: u32 = 1 << 2;
 const DEFER_DISMISS: u32 = 1 << 3;
 const DEFER_TRAY_ICON: u32 = 1 << 4;
+const DEFER_SHUTDOWN: u32 = 1 << 5;
 
 #[derive(Default)]
 struct DeferredMessages {
@@ -274,18 +283,35 @@ thread_local! {
 }
 
 fn defer_flag(flag: u32) {
-    DEFERRED.with(|slot| slot.borrow_mut().flags |= flag);
+    DEFERRED.with(|slot| {
+        let mut state = slot.borrow_mut();
+        if (flag & DEFER_DISMISS) != 0 {
+            state.flags &= !DEFER_REFRESH;
+        }
+        if (flag & DEFER_REFRESH) != 0 {
+            state.flags &= !DEFER_DISMISS;
+        }
+        state.flags |= flag;
+    });
 }
 
 fn drain_deferred(hwnd: HWND) {
     for _ in 0..8 {
+        let pending = DEFERRED.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        if pending.flags == 0 && pending.tool_menu.is_none() && pending.panel_choice.is_none() {
+            return;
+        }
+        if (pending.flags & DEFER_SHUTDOWN) != 0 {
+            ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    toolbar.shutdown(hwnd);
+                }
+            });
+            return;
+        }
         // SAFETY: Check window liveness before draining deferred UI work.
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             DEFERRED.with(|slot| *slot.borrow_mut() = DeferredMessages::default());
-            return;
-        }
-        let pending = DEFERRED.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-        if pending.flags == 0 && pending.tool_menu.is_none() && pending.panel_choice.is_none() {
             return;
         }
         if (pending.flags & DEFER_TRAY_ICON) != 0 {
@@ -308,15 +334,6 @@ fn drain_deferred(hwnd: HWND) {
                 }
             });
         }
-        if (pending.flags & DEFER_DISMISS) != 0 {
-            ACTIVE.with(|active| {
-                if let Ok(mut toolbar) = active.try_borrow_mut() {
-                    toolbar.dismiss(hwnd);
-                } else {
-                    defer_flag(DEFER_DISMISS);
-                }
-            });
-        }
         if (pending.flags & DEFER_REFRESH) != 0 {
             ACTIVE.with(|active| {
                 if let Ok(mut toolbar) = active.try_borrow_mut() {
@@ -325,6 +342,15 @@ fn drain_deferred(hwnd: HWND) {
                     }
                 } else {
                     defer_flag(DEFER_REFRESH);
+                }
+            });
+        }
+        if (pending.flags & DEFER_DISMISS) != 0 {
+            ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    toolbar.dismiss(hwnd);
+                } else {
+                    defer_flag(DEFER_DISMISS);
                 }
             });
         }
@@ -429,10 +455,12 @@ fn main() -> windows::core::Result<()> {
         if hook.is_invalid() {
             return Err(windows::core::Error::from_thread());
         }
+        // Include MOD_SHIFT so Ctrl+Alt+Shift+Q never collides with AltGr+Q ('@') on
+        // Turkish-Q, German, and other international keyboard layouts.
         let _ = RegisterHotKey(
             Some(popup),
             HOTKEY_EXIT,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
             u32::from(b'Q'),
         );
         let _ = RegisterHotKey(
@@ -649,6 +677,12 @@ unsafe fn resolve_events(target: isize, queue: &WorkerQueue) {
     }
 }
 
+enum ClipboardSnapshot {
+    Empty,
+    Text(Vec<u16>),
+    ProtectedOrComplex,
+}
+
 fn replace_selected_text(
     automation: &IUIAutomation,
     previous: &Selection,
@@ -657,42 +691,57 @@ fn replace_selected_text(
     hwnd: HWND,
 ) {
     let mut copied = false;
+    let mut preserve_existing_clipboard = false;
     if edit_is_current(automation, previous, clicked) {
         if is_browser_window(previous.source) {
-            // Preserve non-text clipboard items (images, files) by attempting direct Unicode input
-            // first when CF_UNICODETEXT is absent; otherwise use private clipboard exclusion flags.
-            let has_non_text =
-                unsafe { IsClipboardFormatAvailable(13).is_err() && CountClipboardFormats() > 0 };
-            if has_non_text && toolbar::send_replacement(replacement, previous.source) {
-                return;
-            }
-            let was_empty = unsafe { CountClipboardFormats() == 0 };
-            // SAFETY: Snapshot prior Unicode text without truncating normal payloads, use private
-            // clipboard exclusion formats for the transient paste AND for restoring prior text so
-            // password-manager secrets on the clipboard can never leak to Win+V or Cloud Clipboard.
-            let prior = unsafe { read_clipboard_text(hwnd) };
-            copied = unsafe { copy_with_privacy(hwnd, replacement, true) };
-            let seq_after = unsafe { GetClipboardSequenceNumber() };
-            if copied && toolbar::send_edit(Action::Paste, previous.source) {
-                if prior.is_some() || was_empty {
-                    std::thread::sleep(Duration::from_millis(160));
-                    if unsafe { GetClipboardSequenceNumber() } == seq_after {
-                        if let Some(prev_text) = prior {
-                            let _ = unsafe { copy_with_privacy(hwnd, &prev_text, true) };
-                        } else if was_empty {
-                            unsafe { clear_clipboard_owned(hwnd) };
+            // Inspect clipboard atomically before mutating it: never clobber non-text items
+            // (images, files), oversized payloads, transiently locked clipboards, or password-
+            // manager secrets tagged with ExcludeClipboardContentFromMonitorProcessing.
+            let snapshot = unsafe { snapshot_clipboard(hwnd) };
+            match snapshot {
+                ClipboardSnapshot::ProtectedOrComplex => {
+                    if toolbar::send_replacement(replacement, previous.source) {
+                        return;
+                    }
+                    preserve_existing_clipboard = true;
+                }
+                ClipboardSnapshot::Empty | ClipboardSnapshot::Text(_) => {
+                    if let Some(seq_after) = unsafe { copy_with_privacy(hwnd, replacement, true) } {
+                        copied = true;
+                        if toolbar::send_edit(Action::Paste, previous.source) {
+                            std::thread::sleep(Duration::from_millis(160));
+                            match snapshot {
+                                ClipboardSnapshot::Text(mut prev_text) => {
+                                    unsafe {
+                                        restore_clipboard_if_unchanged(
+                                            hwnd,
+                                            seq_after,
+                                            Some(&prev_text),
+                                        );
+                                    }
+                                    prev_text.fill(0);
+                                    std::hint::black_box(&prev_text);
+                                }
+                                ClipboardSnapshot::Empty => unsafe {
+                                    restore_clipboard_if_unchanged(hwnd, seq_after, None);
+                                },
+                                ClipboardSnapshot::ProtectedOrComplex => {}
+                            }
+                            return;
                         }
                     }
                 }
-                return;
             }
         } else if toolbar::send_replacement(replacement, previous.source) {
             return;
         }
     }
-    // SAFETY: Failed direct insertion falls back to copying the user-requested result.
+    // SAFETY: Failed direct insertion falls back to copying the user-requested result unless
+    // doing so would destroy non-text or password-manager clipboard content.
     unsafe {
-        copied |= !copied && copy(hwnd, replacement);
+        if !preserve_existing_clipboard {
+            copied |= !copied && copy(hwnd, replacement);
+        }
         let _ = PostMessageW(
             Some(hwnd),
             menu::REPLACE_FEEDBACK,
@@ -960,6 +1009,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.shutdown(hwnd);
+                    } else {
+                        defer_flag(DEFER_SHUTDOWN);
                     }
                 });
                 menu::notify_icon(hwnd, false);
@@ -976,6 +1027,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.shutdown(hwnd);
+                    } else {
+                        defer_flag(DEFER_SHUTDOWN);
                     }
                 });
                 menu::notify_icon(hwnd, false);
@@ -1179,7 +1232,6 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
                 let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
-                        menu::refresh_tray_icon(hwnd);
                         toolbar.update_theme(hwnd);
                         true
                     } else {
@@ -1188,12 +1240,62 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                 });
                 if ran {
+                    // Invoke Shell_NotifyIconW outside ACTIVE borrow so sent messages cannot re-enter ACTIVE.
+                    menu::refresh_tray_icon(hwnd);
                     drain_deferred(hwnd);
                 }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
         }
+    }
+}
+
+unsafe fn snapshot_clipboard(hwnd: HWND) -> ClipboardSnapshot {
+    // SAFETY: Acquires the clipboard lock once to classify Empty / ProtectedOrComplex / Text.
+    unsafe {
+        let owner = IsWindow(Some(hwnd)).as_bool().then_some(hwnd);
+        if OpenClipboard(owner).is_err() {
+            return ClipboardSnapshot::ProtectedOrComplex;
+        }
+        let result = (|| -> ClipboardSnapshot {
+            if CountClipboardFormats() == 0 {
+                return ClipboardSnapshot::Empty;
+            }
+            let exclude_fmt =
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+            if exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok() {
+                return ClipboardSnapshot::ProtectedOrComplex;
+            }
+            if IsClipboardFormatAvailable(13).is_err() {
+                return ClipboardSnapshot::ProtectedOrComplex;
+            }
+            let Ok(handle) = GetClipboardData(13) else {
+                return ClipboardSnapshot::ProtectedOrComplex;
+            };
+            let mem = HGLOBAL(handle.0);
+            let total_units = GlobalSize(mem) / size_of::<u16>();
+            if total_units == 0 || total_units > 2_097_152 {
+                return ClipboardSnapshot::ProtectedOrComplex;
+            }
+            let ptr = GlobalLock(mem).cast::<u16>();
+            if ptr.is_null() {
+                return ClipboardSnapshot::ProtectedOrComplex;
+            }
+            let slice = std::slice::from_raw_parts(ptr, total_units);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let mut owned = slice[..len].to_vec();
+            let _ = GlobalUnlock(mem);
+            if owned
+                .last()
+                .is_some_and(|&u| (0xD800..=0xDBFF).contains(&u))
+            {
+                owned.pop();
+            }
+            ClipboardSnapshot::Text(owned)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 
@@ -1285,57 +1387,95 @@ unsafe fn with_clipboard_owner<R>(hwnd: HWND, f: impl FnOnce(HWND) -> R) -> Opti
     }
 }
 
-unsafe fn clear_clipboard_owned(hwnd: HWND) {
-    // SAFETY: Empties transient clipboard contents using a live clipboard owner window.
+unsafe fn restore_clipboard_if_unchanged(hwnd: HWND, expected_seq: u32, prior: Option<&[u16]>) {
+    // SAFETY: Checks GetClipboardSequenceNumber strictly while holding OpenClipboard so concurrent
+    // copies from another process can never be overwritten (eliminates TOCTOU race).
     unsafe {
-        let _ = with_clipboard_owner(hwnd, |owner| {
+        let block = if let Some(text) = prior {
+            let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (text.len() + 1) * 2) else {
+                return;
+            };
+            let output = GlobalLock(mem).cast::<u16>();
+            if output.is_null() {
+                let _ = GlobalFree(Some(mem));
+                return;
+            }
+            std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
+            let _ = GlobalUnlock(mem);
+            Some(mem)
+        } else {
+            None
+        };
+        let transferred = with_clipboard_owner(hwnd, |owner| {
+            let mut moved = false;
             if OpenClipboard(Some(owner)).is_ok() {
-                let _ = EmptyClipboard();
+                if GetClipboardSequenceNumber() == expected_seq
+                    && EmptyClipboard().is_ok()
+                    && let Some(mem) = block
+                {
+                    moved = SetClipboardData(13, Some(HANDLE(mem.0))).is_ok();
+                    if moved {
+                        set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
+                        set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
+                        set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+                    }
+                }
                 let _ = CloseClipboard();
             }
-        });
+            moved
+        })
+        .unwrap_or(false);
+        if let Some(mem) = block
+            && !transferred
+        {
+            let _ = GlobalFree(Some(mem));
+        }
     }
 }
 
-unsafe fn copy_with_privacy(hwnd: HWND, text: &[u16], exclude_from_history: bool) -> bool {
+unsafe fn copy_with_privacy(hwnd: HWND, text: &[u16], exclude_from_history: bool) -> Option<u32> {
     // SAFETY: The allocated block has room for the UTF-16 text and terminator.
-    // Successful SetClipboardData transfers ownership to Windows.
+    // Successful SetClipboardData transfers ownership to Windows, and the resulting
+    // clipboard sequence number is captured before CloseClipboard releases the lock.
     unsafe {
         let Ok(block) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (text.len() + 1) * 2) else {
-            return false;
+            return None;
         };
         let output = GlobalLock(block).cast::<u16>();
         if output.is_null() {
             let _ = GlobalFree(Some(block));
-            return false;
+            return None;
         }
         std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
         let _ = GlobalUnlock(block);
-        let transferred = with_clipboard_owner(hwnd, |owner| {
-            let mut ok = false;
+        let seq = with_clipboard_owner(hwnd, |owner| {
+            let mut captured = None;
             if OpenClipboard(Some(owner)).is_ok() {
-                ok =
+                let ok =
                     EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(block.0))).is_ok();
-                if ok && exclude_from_history {
-                    set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
-                    set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
-                    set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+                if ok {
+                    if exclude_from_history {
+                        set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
+                        set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
+                        set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+                    }
+                    captured = Some(GetClipboardSequenceNumber());
                 }
                 let _ = CloseClipboard();
             }
-            ok
+            captured
         })
-        .unwrap_or(false);
-        if !transferred {
+        .flatten();
+        if seq.is_none() {
             let _ = GlobalFree(Some(block));
         }
-        transferred
+        seq
     }
 }
 
 unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
     // SAFETY: Explicit user Copy action writes Unicode text to the clipboard normally.
-    unsafe { copy_with_privacy(hwnd, text, false) }
+    unsafe { copy_with_privacy(hwnd, text, false).is_some() }
 }
 
 #[cfg(test)]

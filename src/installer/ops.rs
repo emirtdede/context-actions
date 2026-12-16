@@ -55,6 +55,7 @@ pub(super) struct InstallConfig {
 pub(super) struct UninstallConfig {
     pub(super) install_dir: Option<PathBuf>,
     pub(super) delete_user_data: bool,
+    pub(super) locale: Locale,
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +106,11 @@ pub(super) fn detect_existing_install() -> Option<ExistingInstall> {
 }
 
 fn is_reserved_dos_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or("");
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -452,7 +457,7 @@ pub(super) fn run_uninstall(
     if let Some(dir) = target_dir
         && dir.exists()
     {
-        let validated_dir = validate_install_dir(&dir, Locale::En)?;
+        let validated_dir = validate_install_dir(&dir, cfg.locale)?;
         let installed_exe = validated_dir.join(EXE_NAME);
         let backup_exe = validated_dir.join("Context Actions.exe.bak");
         let self_exe = std::env::current_exe().ok();
@@ -515,16 +520,17 @@ pub(super) fn schedule_self_cleanup(dir: &Path) {
     let sys32 = system32_dir();
     let cmd_exe = sys32.join("cmd.exe");
     let ping_exe = sys32.join("ping.exe");
-    // Launch cmd.exe and ping.exe strictly from System32 and pass target paths via environment
-    // variables so search-order hijacking and cmd metacharacter parsing are impossible.
-    // Use raw_arg with /S /C "..." so Rust's MSVC argv escaping does not emit \" sequences that
-    // cmd.exe fails to parse (which would otherwise fail with exit code 123).
+    // Launch cmd.exe and ping.exe strictly from System32 with System32 as working directory
+    // so cmd.exe never holds an open handle on `dir` (which would block rmdir with sharing
+    // violation). Pass /D (disable AutoRun) and /V:OFF (disable !var! delayed expansion) and
+    // supply paths via environment variables to avoid search-order or metacharacter issues.
     let _ = Command::new(&cmd_exe)
+        .current_dir(&sys32)
         .env("VELLIUM_CLEANUP_PING", &ping_exe)
         .env("VELLIUM_CLEANUP_EXE", &exe)
         .env("VELLIUM_CLEANUP_DIR", dir)
         .raw_arg(
-            "/S /C \"\"%VELLIUM_CLEANUP_PING%\" -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1\"",
+            "/D /V:OFF /S /C \"\"%VELLIUM_CLEANUP_PING%\" -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1\"",
         )
         .creation_flags_no_window()
         .spawn();

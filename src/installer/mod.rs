@@ -31,7 +31,8 @@ use windows::{
             HiDpi::*,
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
-                VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+                VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+                VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -177,6 +178,7 @@ struct UiState {
     options_anim_at: Instant,
     lang_menu_open: bool,
     path_focused: bool,
+    path_all_selected: bool,
     progress_pct: u8,
     progress_stage: ProgressStage,
     progress_is_uninstall: bool,
@@ -196,9 +198,18 @@ struct UiState {
 
 impl UiState {
     fn new(mode: Mode, initial_dir: Option<PathBuf>) -> Self {
-        let now = Instant::now();
         let existing = detect_existing_install();
         let autostart = existing.is_some() && crate::menu::has_startup_entry();
+        Self::new_with(mode, initial_dir, existing, autostart)
+    }
+
+    fn new_with(
+        mode: Mode,
+        initial_dir: Option<PathBuf>,
+        existing: Option<ExistingInstall>,
+        autostart: bool,
+    ) -> Self {
+        let now = Instant::now();
         let dir = initial_dir
             .or_else(|| existing.as_ref().map(|e| e.install_dir.clone()))
             .unwrap_or_else(default_install_dir);
@@ -229,6 +240,7 @@ impl UiState {
             options_anim_at: now,
             lang_menu_open: false,
             path_focused: false,
+            path_all_selected: false,
             progress_pct: 0,
             progress_stage: ProgressStage::Validate,
             progress_is_uninstall: mode == Mode::Uninstall,
@@ -259,6 +271,7 @@ impl UiState {
         self.screen_changed_at = Instant::now();
         self.lang_menu_open = false;
         self.path_focused = false;
+        self.path_all_selected = false;
         self.hover = None;
         self.pressed = None;
         self.focused_hit = None;
@@ -279,6 +292,7 @@ impl UiState {
         self.focused_hit = None;
         if !open {
             self.path_focused = false;
+            self.path_all_selected = false;
         }
     }
 
@@ -407,11 +421,14 @@ pub(crate) fn run(mode: Mode, initial_dir: Option<PathBuf>) -> Result<()> {
         let mut dpi = 96u32;
         let mut dpi_y = 96u32;
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-        let scale = dpi.max(96) as f32 / 96.0;
+        let scale =
+            compute_installer_window_scale(work.right - work.left, work.bottom - work.top, dpi);
         let px_w = (WIN_W * scale).round() as i32;
         let px_h = (WIN_H * scale).round() as i32;
-        let x = work.left + ((work.right - work.left - px_w) / 2);
-        let y = work.top + ((work.bottom - work.top - px_h) / 2);
+        let x = (work.left + ((work.right - work.left - px_w) / 2))
+            .clamp(work.left, (work.right - px_w).max(work.left));
+        let y = (work.top + ((work.bottom - work.top - px_h) / 2))
+            .clamp(work.top, (work.bottom - px_h).max(work.top));
 
         let mut st = initial_state;
         st.scale = scale;
@@ -468,6 +485,15 @@ pub(crate) fn run(mode: Mode, initial_dir: Option<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn compute_installer_window_scale(work_w: i32, work_h: i32, dpi: u32) -> f32 {
+    let avail_w = (work_w - 16).max(320) as f32;
+    let avail_h = (work_h - 16).max(240) as f32;
+    (dpi.max(96) as f32 / 96.0)
+        .min(avail_w / WIN_W)
+        .min(avail_h / WIN_H)
+        .max(0.5)
 }
 
 fn animations_enabled() -> bool {
@@ -539,7 +565,7 @@ fn welcome_options_rect() -> RectF {
 }
 
 fn options_hide_rect(rtl: bool, sheet_y: f32) -> RectF {
-    RectF::new(CARD_W - 24.0 - 94.0, sheet_y + 12.0, 94.0, 28.0).mirror(rtl)
+    RectF::new(CARD_W - 24.0 - 116.0, sheet_y + 12.0, 116.0, 28.0).mirror(rtl)
 }
 
 fn options_lang_rect(rtl: bool, sheet_y: f32) -> RectF {
@@ -804,6 +830,7 @@ fn start_uninstall_worker(hwnd: HWND, st: &mut UiState) {
     let cfg = UninstallConfig {
         install_dir: (!st.install_dir.trim().is_empty()).then_some(dir),
         delete_user_data: st.delete_user_data,
+        locale: st.locale,
     };
     st.worker_busy = true;
     st.progress_is_uninstall = true;
@@ -863,6 +890,7 @@ fn handle_click(hwnd: HWND, hit: Hit) {
         }
         if hit != Hit::PathInput {
             st.path_focused = false;
+            st.path_all_selected = false;
         }
         match hit {
             Hit::Minimize => minimize_now = true,
@@ -888,7 +916,11 @@ fn handle_click(hwnd: HWND, hit: Hit) {
                     update_window_title(hwnd, st);
                 }
             }
-            Hit::PathInput => st.path_focused = true,
+            Hit::PathInput => {
+                st.path_focused = true;
+                st.focused_hit = Some(Hit::PathInput);
+                st.path_all_selected = false;
+            }
             Hit::BrowseDir => browse_current = Some(PathBuf::from(st.install_dir.trim())),
             Hit::CheckDesktop => st.desktop_shortcut = !st.desktop_shortcut,
             Hit::CheckStartMenu => st.start_menu_shortcut = !st.start_menu_shortcut,
@@ -1113,11 +1145,13 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     if h == Some(Hit::TitleDrag) {
                         st.lang_menu_open = false;
                         st.path_focused = false;
+                        st.path_all_selected = false;
                         return h;
                     }
                     if h.is_none() {
                         st.lang_menu_open = false;
                         st.path_focused = false;
+                        st.path_all_selected = false;
                     }
                     st.pressed = h;
                     h
@@ -1164,10 +1198,15 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                     if let Some(c) = ch
                         && !c.is_control()
-                        && st.install_dir.len() < 240
                     {
-                        st.install_dir.push(c);
-                        return true;
+                        if st.path_all_selected {
+                            st.install_dir.clear();
+                            st.path_all_selected = false;
+                        }
+                        if st.install_dir.len() < 240 {
+                            st.install_dir.push(c);
+                            return true;
+                        }
                     }
                     false
                 });
@@ -1251,13 +1290,21 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                     return LRESULT(0);
                 }
-                if vk == VK_BACK.0 {
+                if vk == VK_BACK.0 || vk == VK_DELETE.0 {
                     let changed = STATE.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let Some(st) = guard.as_mut() else {
                             return false;
                         };
-                        if st.path_focused {
+                        if !st.path_focused {
+                            return false;
+                        }
+                        if st.path_all_selected {
+                            st.path_all_selected = false;
+                            let had = !st.install_dir.is_empty();
+                            st.install_dir.clear();
+                            had
+                        } else if vk == VK_BACK.0 {
                             st.install_dir.pop().is_some()
                         } else {
                             false
@@ -1270,19 +1317,19 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 }
                 let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
                 if ctrl_down && vk == b'A' as u16 {
-                    let cleared = STATE.with(|cell| {
+                    let selected = STATE.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let Some(st) = guard.as_mut() else {
                             return false;
                         };
-                        if st.path_focused {
-                            st.install_dir.clear();
+                        if st.path_focused && !st.install_dir.is_empty() {
+                            st.path_all_selected = true;
                             true
                         } else {
                             false
                         }
                     });
-                    if cleared {
+                    if selected {
                         render_layered(hwnd);
                     }
                     return LRESULT(0);
@@ -1309,6 +1356,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             STATE.with(|cell| {
                                 if let Some(st) = cell.borrow_mut().as_mut() {
                                     st.install_dir = pasted;
+                                    st.path_all_selected = false;
                                 }
                             });
                             render_layered(hwnd);
@@ -1373,24 +1421,50 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 render_layered(hwnd);
                 LRESULT(0)
             }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION if wp.0 != 0 => {
+                let cleanup_dir = STATE.with(|cell| {
+                    cell.borrow_mut()
+                        .as_mut()
+                        .and_then(|s| s.deferred_self_cleanup.take())
+                });
+                if let Some(dir) = cleanup_dir {
+                    schedule_self_cleanup(&dir);
+                }
+                LRESULT(0)
+            }
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xffff) as u32;
-                let scale = dpi.max(96) as f32 / 96.0;
                 let bounds = &*(lp.0 as *const RECT);
+                let monitor = MonitorFromRect(bounds, MONITOR_DEFAULTTONEAREST);
+                let mut mon_info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let work = if GetMonitorInfoW(monitor, &mut mon_info).as_bool() {
+                    mon_info.rcWork
+                } else {
+                    *bounds
+                };
+                let scale = compute_installer_window_scale(
+                    work.right - work.left,
+                    work.bottom - work.top,
+                    dpi,
+                );
+                let px_w = (WIN_W * scale).round() as i32;
+                let px_h = (WIN_H * scale).round() as i32;
+                let x = bounds
+                    .left
+                    .clamp(work.left, (work.right - px_w).max(work.left));
+                let y = bounds
+                    .top
+                    .clamp(work.top, (work.bottom - px_h).max(work.top));
                 STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.scale = scale;
                     }
                 });
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    bounds.left,
-                    bounds.top,
-                    (WIN_W * scale).round() as i32,
-                    (WIN_H * scale).round() as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let _ = SetWindowPos(hwnd, None, x, y, px_w, px_h, SWP_NOZORDER | SWP_NOACTIVATE);
                 render_layered(hwnd);
                 LRESULT(0)
             }
@@ -1467,6 +1541,7 @@ fn advance_installer_focus(st: &mut UiState, backward: bool) {
     };
     st.focused_hit = Some(items[next]);
     st.path_focused = st.focused_hit == Some(Hit::PathInput);
+    st.path_all_selected = false;
 }
 
 #[derive(Clone, Copy)]
@@ -3483,25 +3558,24 @@ impl InstallerPainter {
         } else {
             pal.link_fg
         };
-        let hide_off = if rtl { 8.0 } else { -8.0 };
+        let hide_text_r = RectF::new(
+            hide_r.l + if rtl { 26.0 } else { 6.0 },
+            hide_r.t,
+            (hide_r.r - hide_r.l - 32.0).max(20.0),
+            hide_r.b - hide_r.t,
+        );
         self.draw_text_dir(
             s.hide_btn,
             &self.link_fmt,
-            RectF::new(
-                hide_r.l + hide_off,
-                hide_r.t,
-                hide_r.r - hide_r.l,
-                hide_r.b - hide_r.t,
-            )
-            .d2d(),
+            hide_text_r.d2d(),
             hide_col,
             rtl,
             false,
         );
         let chev_x = if rtl {
-            SHADOW_PAD + hide_r.l + 18.0
+            SHADOW_PAD + hide_r.l + 14.0
         } else {
-            SHADOW_PAD + hide_r.r - 18.0
+            SHADOW_PAD + hide_r.r - 14.0
         };
         self.draw_chevron(
             chev_x,
@@ -3556,7 +3630,24 @@ impl InstallerPainter {
             },
             if st.path_focused || pal.hc { 1.5 } else { 1.0 },
         );
-        let path_display = if st.path_focused {
+        let all_selected = st.path_focused && st.path_all_selected && !st.install_dir.is_empty();
+        if all_selected {
+            self.fill_rr(
+                D2D_RECT_F {
+                    left: path_r.left + 6.0,
+                    top: path_r.top + 5.0,
+                    right: path_r.right - 6.0,
+                    bottom: path_r.bottom - 5.0,
+                },
+                5.0,
+                if pal.hc {
+                    pal.primary_bg
+                } else {
+                    rgba(76, 194, 255, 0.28)
+                },
+            );
+        }
+        let path_display = if st.path_focused && !all_selected {
             format!("{}|", st.install_dir)
         } else {
             st.install_dir.clone()
@@ -3571,7 +3662,11 @@ impl InstallerPainter {
                 right: path_r.right - 10.0,
                 bottom: path_r.bottom,
             },
-            pal.text_primary,
+            if all_selected && pal.hc {
+                pal.primary_fg
+            } else {
+                pal.text_primary
+            },
             false,
             true,
         );
@@ -3610,7 +3705,7 @@ impl InstallerPainter {
             false,
         );
 
-        // Row 3: 3 Checkboxes (Desktop, Start menu, Autostart — NO CLI checkbox).
+        // Row 3: 3 Checkboxes (Desktop, Start menu, Autostart - NO CLI checkbox).
         let checks = [
             (Hit::CheckDesktop, st.desktop_shortcut, s.opt_desktop),
             (
@@ -3752,7 +3847,7 @@ mod tests {
 
     #[test]
     fn installer_state_machine_covers_all_six_screens_and_rtl_hit_testing() {
-        let mut st = UiState::new(Mode::Setup, None);
+        let mut st = UiState::new_with(Mode::Setup, None, None, false);
         st.reduced_motion = true;
         assert_eq!(st.screen, Screen::Welcome);
         assert!(st.desktop_shortcut && st.start_menu_shortcut && !st.autostart);
@@ -3909,6 +4004,13 @@ mod tests {
         );
         assert!(
             validate_install_dir(
+                std::path::Path::new(r"C:\Users\Public\CON .txt\App"),
+                Locale::En
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_dir(
                 std::path::Path::new(r"C:\Users\Public\COM1\App"),
                 Locale::En
             )
@@ -3930,7 +4032,7 @@ mod tests {
 
     #[test]
     fn installer_focus_cycle_covers_controls_forward_and_backward() {
-        let mut st = UiState::new(Mode::Setup, None);
+        let mut st = UiState::new_with(Mode::Setup, None, None, false);
         st.reduced_motion = true;
         assert_eq!(st.focused_hit, None);
         advance_installer_focus(&mut st, false);
@@ -3957,7 +4059,7 @@ mod tests {
     #[test]
     fn self_cleanup_cmd_deletes_exe_and_folder_with_spaces() {
         let dir = std::env::temp_dir().join(format!(
-            "Vellium Context Actions Cleanup Test ({})",
+            "Vellium Context Actions !TEMP! Cleanup Test ({})",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3981,6 +4083,18 @@ mod tests {
         }
         assert!(exe_gone, "self-cleanup failed to delete executable");
         assert!(dir_gone, "self-cleanup failed to remove install directory");
+    }
+
+    #[test]
+    fn installer_window_scale_clamps_within_constrained_work_area() {
+        let s_hd_150 = compute_installer_window_scale(1366, 728, 144);
+        assert!((WIN_W * s_hd_150).round() as i32 <= 1366);
+        assert!((WIN_H * s_hd_150).round() as i32 <= 728);
+        let s_compact_200 = compute_installer_window_scale(1280, 680, 192);
+        assert!((WIN_W * s_compact_200).round() as i32 <= 1280);
+        assert!((WIN_H * s_compact_200).round() as i32 <= 680);
+        let s_4k_200 = compute_installer_window_scale(3840, 2100, 192);
+        assert!((s_4k_200 - 2.0).abs() < 0.001);
     }
 
     #[test]

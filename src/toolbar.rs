@@ -6,20 +6,17 @@ use std::{
 
 #[path = "glass.rs"]
 pub(super) mod glass;
-use windows::{
-    Win32::{
-        Foundation::*,
-        Graphics::{Dwm::*, Gdi::*},
-        System::{DataExchange::IsClipboardFormatAvailable, Variant::*},
-        UI::{
-            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::{MARGINS, WM_MOUSELEAVE},
-            HiDpi::*,
-            Input::KeyboardAndMouse::*,
-            WindowsAndMessaging::*,
-        },
+use windows::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{DataExchange::IsClipboardFormatAvailable, Variant::*},
+    UI::{
+        Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+        Controls::{MARGINS, WM_MOUSELEAVE},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
     },
-    core::w,
 };
 
 const CONFIRM: Duration = Duration::from_millis(1050);
@@ -994,7 +991,9 @@ impl Surface {
                 (&border as *const u32).cast(),
                 size_of::<u32>() as u32,
             );
-            if !using_comp && circular && width > 0 && height > 0 {
+            if circular && width > 0 && height > 0 {
+                // Clip OS hit-testing to the wheel disk so clicks in the 4 transparent corners
+                // pass through to external apps underneath (HTTRANSPARENT only works same-thread).
                 let region = CreateEllipticRgn(0, 0, width + 1, height + 1);
                 if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), false) == 0 {
                     let _ = DeleteObject(region.into());
@@ -1058,304 +1057,11 @@ impl Surface {
     }
 
     pub(super) fn paint(&self, hwnd: HWND) {
-        // SAFETY: GDI objects are selected only during this paint and restored before deletion.
+        // SAFETY: WS_EX_NOREDIRECTIONBITMAP windows are rendered exclusively by DirectComposition
+        // (and hidden if Composition is unavailable), so WM_PAINT only validates the update region.
         unsafe {
             let mut paint = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut paint);
-            if self
-                .glass
-                .try_borrow()
-                .is_ok_and(|surface| surface.is_some())
-            {
-                let _ = EndPaint(hwnd, &paint);
-                return;
-            }
-            let mut client = RECT::default();
-            if GetClientRect(hwnd, &mut client).is_ok()
-                && glass::draw_dc(dc, self, client, menu::tr())
-            {
-                let _ = EndPaint(hwnd, &paint);
-                return;
-            }
-            let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-            let old_brush = SelectObject(dc, brush.into());
-            let light = self.light;
-            let text_color = if self.high_contrast {
-                COLORREF(GetSysColor(COLOR_WINDOWTEXT))
-            } else {
-                if light {
-                    rgb(0, 0, 0)
-                } else {
-                    rgb(244, 244, 247)
-                }
-            };
-            // Black leaves the extended client frame clear for the DWM material.
-            let background = if self.system_backdrop {
-                COLORREF(0)
-            } else if self.high_contrast {
-                COLORREF(GetSysColor(COLOR_WINDOW))
-            } else {
-                solid_background(menu::Preference::Theme.get(), light)
-            };
-            let _ = SetDCBrushColor(dc, background);
-            FillRect(dc, &paint.rcPaint, brush);
-            let font = CreateFontW(
-                -self.px(12),
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            let old_font = SelectObject(dc, font.into());
-            let _ = SetBkMode(dc, TRANSPARENT);
-            let tr = menu::tr();
-            let wheel_mode = self.is_wheel();
-            if wheel_mode {
-                let (inner_r, outer_r) = self.wheel_radii();
-                let (cx_f, cy_f) = self.wheel_center();
-                let cx = self.px(cx_f.round() as i32);
-                let cy = self.px(cy_f.round() as i32);
-                let inner_px = self.px(inner_r.round() as i32);
-                let outer_px = self.px(outer_r.round() as i32);
-                let divider_color = if self.high_contrast {
-                    COLORREF(GetSysColor(COLOR_WINDOWTEXT))
-                } else if light {
-                    rgb(210, 215, 224)
-                } else {
-                    rgb(72, 78, 90)
-                };
-                if let Some(hovered) = self.hover
-                    && let Some(index) = self.actions.iter().position(|&item| item == hovered)
-                {
-                    let count = self.actions.len() as f64;
-                    let step = std::f64::consts::TAU / count;
-                    let start = -std::f64::consts::FRAC_PI_2 + (index as f64 - 0.5) * step;
-                    let end = start + step;
-                    let hover_color = if self.high_contrast {
-                        COLORREF(GetSysColor(COLOR_HIGHLIGHT))
-                    } else if light {
-                        rgb(220, 232, 248)
-                    } else {
-                        rgb(52, 66, 88)
-                    };
-                    let _ = SetDCBrushColor(dc, hover_color);
-                    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                    // GDI Pie winds counter-clockwise from radial1 to radial2.
-                    let x1 = cx + (end.cos() * f64::from(outer_px)).round() as i32;
-                    let y1 = cy + (end.sin() * f64::from(outer_px)).round() as i32;
-                    let x2 = cx + (start.cos() * f64::from(outer_px)).round() as i32;
-                    let y2 = cy + (start.sin() * f64::from(outer_px)).round() as i32;
-                    let _ = Pie(
-                        dc,
-                        cx - outer_px,
-                        cy - outer_px,
-                        cx + outer_px,
-                        cy + outer_px,
-                        x1,
-                        y1,
-                        x2,
-                        y2,
-                    );
-                    let _ = SelectObject(dc, old_pen);
-                }
-                let pen = CreatePen(PS_SOLID, self.px(2).max(1), divider_color);
-                let old_pen = SelectObject(dc, pen.into());
-                let count = self.actions.len();
-                for index in 0..count {
-                    let angle = -std::f64::consts::FRAC_PI_2
-                        + (index as f64 - 0.5) * std::f64::consts::TAU / count as f64;
-                    let (sin, cos) = angle.sin_cos();
-                    let _ = MoveToEx(
-                        dc,
-                        cx + (cos * f64::from(inner_px)).round() as i32,
-                        cy + (sin * f64::from(inner_px)).round() as i32,
-                        None,
-                    );
-                    let _ = LineTo(
-                        dc,
-                        cx + (cos * f64::from(outer_px)).round() as i32,
-                        cy + (sin * f64::from(outer_px)).round() as i32,
-                    );
-                }
-                let hub_fill = if self.high_contrast {
-                    COLORREF(GetSysColor(COLOR_WINDOW))
-                } else if self.system_backdrop {
-                    COLORREF(0)
-                } else if light {
-                    rgb(245, 247, 250)
-                } else {
-                    rgb(22, 24, 30)
-                };
-                let _ = SetDCBrushColor(dc, hub_fill);
-                let _ = Ellipse(
-                    dc,
-                    cx - inner_px,
-                    cy - inner_px,
-                    cx + inner_px,
-                    cy + inner_px,
-                );
-                let _ = SelectObject(dc, old_pen);
-                let _ = DeleteObject(pen.into());
-                if let Some(active) = self
-                    .hover
-                    .or_else(|| self.copied_until.is_some().then_some(Action::Copy))
-                {
-                    let confirmed = active == Action::Copy && self.copied_until.is_some();
-                    let _ = SetTextColor(dc, text_color);
-                    let mut hub_label: Vec<_> =
-                        active.label(tr, confirmed).encode_utf16().collect();
-                    let mut hub_rect = RECT {
-                        left: cx - inner_px + self.px(4),
-                        top: cy - inner_px + self.px(4),
-                        right: cx + inner_px - self.px(4),
-                        bottom: cy + inner_px - self.px(4),
-                    };
-                    DrawTextW(
-                        dc,
-                        &mut hub_label,
-                        &mut hub_rect,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
-                }
-            }
-            for (index, action) in self.actions.iter().copied().enumerate() {
-                let (left, top) = self.cell(index);
-                let right = self.px(left + 76);
-                let (left, top) = (self.px(left), self.px(top));
-                let confirmed = action == Action::Copy && self.copied_until.is_some();
-                let mut ink = if self.enabled.contains(&action) {
-                    text_color
-                } else if self.high_contrast {
-                    COLORREF(GetSysColor(COLOR_GRAYTEXT))
-                } else {
-                    rgb(154, 155, 163)
-                };
-                if self.hover == Some(action) && !confirmed {
-                    if self.high_contrast {
-                        ink = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
-                    }
-                    if !wheel_mode {
-                        let color = if self.high_contrast {
-                            COLORREF(GetSysColor(COLOR_HIGHLIGHT))
-                        } else if light {
-                            rgb(224, 230, 235)
-                        } else {
-                            rgb(53, 56, 64)
-                        };
-                        let _ = SetDCBrushColor(dc, color);
-                        let old = SelectObject(dc, GetStockObject(NULL_PEN));
-                        let _ = RoundRect(
-                            dc,
-                            left + self.px(2),
-                            top + self.px(5),
-                            right - self.px(2),
-                            top + self.px(59),
-                            self.px(17),
-                            self.px(17),
-                        );
-                        let _ = SelectObject(dc, old);
-                    }
-                }
-                if confirmed && !self.high_contrast {
-                    ink = if light {
-                        rgb(0, 102, 62)
-                    } else {
-                        rgb(151, 236, 191)
-                    };
-                }
-                if self.content != 2 {
-                    let pen = CreatePen(PS_SOLID, self.px(2).max(1), ink);
-                    let old_pen = SelectObject(dc, pen.into());
-                    draw_icon(
-                        dc,
-                        action,
-                        confirmed,
-                        left + self.px(28),
-                        top + self.px(if self.content == 1 { 22 } else { 11 }),
-                        |value| self.px(value),
-                    );
-                    let _ = SelectObject(dc, old_pen);
-                    let _ = DeleteObject(pen.into());
-                }
-                if self.content != 1 {
-                    let _ = SetTextColor(dc, ink);
-                    let mut label: Vec<_> = action.label(tr, confirmed).encode_utf16().collect();
-                    let mut bounds = RECT {
-                        left,
-                        top: top + self.px(if self.content == 2 { 0 } else { 34 }),
-                        right,
-                        bottom: top + self.px(if self.content == 2 { 64 } else { 57 }),
-                    };
-                    DrawTextW(
-                        dc,
-                        &mut label,
-                        &mut bounds,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                }
-            }
-            for (row, label, left, top, width, enabled) in self.panel_rows() {
-                let mut bounds = RECT {
-                    left: self.px(left),
-                    top: self.px(top),
-                    right: self.px(left + width),
-                    bottom: self.px(top + ROW_HEIGHT),
-                };
-                if self
-                    .panel
-                    .as_ref()
-                    .is_some_and(|panel| panel.hover == Some(row))
-                {
-                    let _ = SetDCBrushColor(
-                        dc,
-                        if light {
-                            rgb(225, 231, 241)
-                        } else {
-                            rgb(52, 58, 70)
-                        },
-                    );
-                    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                    let _ = RoundRect(
-                        dc,
-                        bounds.left,
-                        bounds.top,
-                        bounds.right,
-                        bounds.bottom,
-                        self.px(12),
-                        self.px(12),
-                    );
-                    let _ = SelectObject(dc, old_pen);
-                }
-                let _ = SetTextColor(
-                    dc,
-                    if enabled {
-                        text_color
-                    } else {
-                        rgb(135, 139, 150)
-                    },
-                );
-                let mut label: Vec<_> = label.encode_utf16().collect();
-                bounds.left += self.px(9);
-                bounds.right -= self.px(8);
-                DrawTextW(
-                    dc,
-                    &mut label,
-                    &mut bounds,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
-            }
-            let _ = SelectObject(dc, old_font);
-            let _ = SelectObject(dc, old_brush);
-            let _ = DeleteObject(font.into());
+            let _ = BeginPaint(hwnd, &mut paint);
             let _ = EndPaint(hwnd, &paint);
         }
     }
@@ -1579,28 +1285,6 @@ pub(super) fn apply_backdrop(
 
 const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
     COLORREF(red | green << 8 | blue << 16)
-}
-
-pub(super) fn draw_icon(
-    dc: HDC,
-    action: Action,
-    confirmed: bool,
-    x: i32,
-    y: i32,
-    px: impl Fn(i32) -> i32,
-) {
-    let paths = icon_paths(action, confirmed);
-    // SAFETY: Each path is a small initialized point slice borrowed for the GDI call.
-    for path in paths {
-        let points: Vec<_> = path
-            .iter()
-            .map(|&(dx, dy)| POINT {
-                x: x + px(dx),
-                y: y + px(dy),
-            })
-            .collect();
-        let _ = unsafe { Polyline(dc, &points) };
-    }
 }
 
 pub(super) fn icon_paths(action: Action, confirmed: bool) -> &'static [&'static [(i32, i32)]] {

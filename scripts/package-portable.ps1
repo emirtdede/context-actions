@@ -18,7 +18,8 @@ $expected = if ($Architecture -eq "arm64") { 0xAA64 } else { 0x8664 }
 if ([BitConverter]::ToUInt32($binaryBytes, $peOffset) -ne 0x4550 -or $machine -ne $expected) {
     throw "The binary is not a PE executable for $Architecture."
 }
-$folder = Join-Path $Destination "Context Actions $Architecture"
+$destDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+$folder = Join-Path $destDir "Context Actions $Architecture"
 if (Test-Path $folder) { Remove-Item -Recurse -Force $folder }
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $exe = Join-Path $folder "Context Actions.exe"
@@ -63,7 +64,7 @@ $sbomJson = $sbom | ConvertTo-Json -Depth 8
 [IO.File]::WriteAllText((Join-Path $folder "sbom.cdx.json"), $sbomJson, $utf8NoBom)
 $binaryHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 "$binaryHash  Context Actions.exe" | Set-Content -LiteralPath (Join-Path $folder "SHA256SUMS.txt") -Encoding ascii
-$zip = Join-Path $Destination "Context Actions $Architecture.zip"
+$zip = Join-Path $destDir "Context Actions $Architecture.zip"
 Compress-Archive -LiteralPath $folder -DestinationPath $zip -Force
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 "$zipHash  Context Actions $Architecture.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii

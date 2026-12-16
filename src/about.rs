@@ -557,6 +557,7 @@ struct State {
     viewport_h: f32,
     scroll: f32,
     hover: Option<Hit>,
+    focus: Option<Hit>,
     pressed: Option<Hit>,
     dragging: bool,
     drag_offset_y: f32,
@@ -670,6 +671,7 @@ pub(super) fn open(owner: HWND) {
             st.viewport_h = max_client_h;
             st.scroll = 0.0;
             st.hover = None;
+            st.focus = None;
             st.pressed = None;
             st.dragging = false;
             st.copied_key = None;
@@ -1140,6 +1142,7 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             redraw = true;
                         }
                         other => {
+                            st.focus = None;
                             st.pressed = other;
                             redraw = true;
                         }
@@ -1204,7 +1207,7 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             STATE.with(|s| {
                                 let mut st = s.borrow_mut();
                                 let next = match st
-                                    .hover
+                                    .focus
                                     .and_then(|h| targets.iter().position(|&item| item == h))
                                 {
                                     Some(idx) if backward => {
@@ -1219,14 +1222,17 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                                     None => 0,
                                 };
                                 let hit = targets[next];
-                                st.hover = Some(hit);
+                                st.focus = Some(hit);
                                 st.scroll = scroll_hit_into_view(st.scroll, st.viewport_h, hit);
                             });
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
                     VK_RETURN | VK_SPACE => {
-                        let active = STATE.with(|s| s.borrow().hover);
+                        let active = STATE.with(|s| {
+                            let st = s.borrow();
+                            st.focus.or(st.hover)
+                        });
                         if let Some(hit) = active
                             && is_pointer_hit(Some(hit))
                         {
@@ -1364,6 +1370,7 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
 }
 
 struct Palette {
+    high_contrast: bool,
     bg: D2D1_COLOR_F,
     card: D2D1_COLOR_F,
     tile: D2D1_COLOR_F,
@@ -1376,6 +1383,7 @@ struct Palette {
     muted: D2D1_COLOR_F,
     subtle: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
+    focus_ring: D2D1_COLOR_F,
     hover_text: D2D1_COLOR_F,
     hover_muted: D2D1_COLOR_F,
     hover_icon: D2D1_COLOR_F,
@@ -1396,14 +1404,15 @@ struct Palette {
 
 fn current_palette() -> Palette {
     if high_contrast_enabled() {
-        // SAFETY: Standard Windows High Contrast system colors.
+        // SAFETY: Standard Windows High Contrast system colors; use COLOR_WINDOWTEXT
+        // (never disabled-control COLOR_GRAYTEXT) for active copy buttons and body copy.
         unsafe {
             let win = colorref_to_d2d(COLORREF(GetSysColor(COLOR_WINDOW)), 1.0);
             let txt = colorref_to_d2d(COLORREF(GetSysColor(COLOR_WINDOWTEXT)), 1.0);
-            let muted = colorref_to_d2d(COLORREF(GetSysColor(COLOR_GRAYTEXT)), 1.0);
             let hi = colorref_to_d2d(COLORREF(GetSysColor(COLOR_HIGHLIGHT)), 1.0);
             let hitxt = colorref_to_d2d(COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT)), 1.0);
             return Palette {
+                high_contrast: true,
                 bg: win,
                 card: win,
                 tile: win,
@@ -1413,9 +1422,10 @@ fn current_palette() -> Palette {
                 border_hover: txt,
                 divider: txt,
                 text: txt,
-                muted,
-                subtle: muted,
+                muted: txt,
+                subtle: txt,
                 accent: hi,
+                focus_ring: hi,
                 hover_text: hitxt,
                 hover_muted: hitxt,
                 hover_icon: hitxt,
@@ -1436,6 +1446,7 @@ fn current_palette() -> Palette {
         }
     }
     Palette {
+        high_contrast: false,
         bg: rgba(0, 0, 0, 1.0),
         card: rgba(11, 11, 15, 1.0),
         tile: rgba(16, 16, 22, 1.0),
@@ -1448,6 +1459,7 @@ fn current_palette() -> Palette {
         muted: rgba(162, 168, 182, 1.0),
         subtle: rgba(122, 128, 144, 1.0),
         accent: rgba(76, 194, 255, 1.0),
+        focus_ring: rgba(76, 194, 255, 0.95),
         hover_text: rgba(245, 245, 247, 1.0),
         hover_muted: rgba(162, 168, 182, 1.0),
         hover_icon: rgba(76, 194, 255, 1.0),
@@ -2019,6 +2031,28 @@ impl AboutPainter {
         }
     }
 
+    fn draw_focus_ring(&self, bounds: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
+        // SAFETY: Active BeginDraw..EndDraw context on UI thread.
+        unsafe {
+            self.brush.SetColor(&color);
+            self.target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bounds.left + 1.0,
+                        top: bounds.top + 1.0,
+                        right: bounds.right - 1.0,
+                        bottom: bounds.bottom - 1.0,
+                    },
+                    radiusX: (radius - 1.0).max(1.0),
+                    radiusY: (radius - 1.0).max(1.0),
+                },
+                &self.brush,
+                2.0,
+                None,
+            );
+        }
+    }
+
     fn draw_copy_pill(
         &self,
         bounds: D2D_RECT_F,
@@ -2057,7 +2091,7 @@ impl AboutPainter {
             right: width,
             bottom: height,
         };
-        let (scale, scroll, hover, dragging, copied_key, viewport_h) = STATE.with(|s| {
+        let (scale, scroll, hover, focus, dragging, copied_key, viewport_h) = STATE.with(|s| {
             let mut st = s.borrow_mut();
             let scale = (width as f32 / LOGICAL_W).max(0.5);
             st.scale = scale;
@@ -2067,6 +2101,7 @@ impl AboutPainter {
                 scale,
                 st.scroll,
                 st.hover,
+                st.focus,
                 st.dragging,
                 st.copied_key,
                 st.viewport_h,
@@ -2702,6 +2737,33 @@ impl AboutPainter {
                     ),
                     if hovered { p.hover_muted } else { p.subtle },
                 );
+            }
+
+            // Dedicated keyboard focus ring (preserved independently of mouse hover).
+            if let Some(focused) = focus
+                && let Some(raw_rect) = hit_rect(&l, focused)
+            {
+                let mut fr = raw_rect.to_d2d(scroll);
+                let radius = match focused {
+                    Hit::SiteLink | Hit::GitHubLink | Hit::SponsorLink | Hit::ContactEmail(_) => {
+                        fr.left -= 3.0;
+                        fr.top -= 1.0;
+                        fr.right += 3.0;
+                        fr.bottom += 1.0;
+                        6.0
+                    }
+                    Hit::CopySignature | Hit::ContactCopy(_) => 6.0,
+                    Hit::MicrosoftRef(_) => 7.0,
+                    Hit::CompanySourceLink | Hit::Legal(_) | Hit::Social(_) => 9.0,
+                    Hit::License(_) => 10.0,
+                    Hit::ScrollThumb | Hit::ScrollTrack => 0.0,
+                };
+                let ring_color = if p.high_contrast && hover == Some(focused) {
+                    p.hover_text
+                } else {
+                    p.focus_ring
+                };
+                self.draw_focus_ring(fr, radius, ring_color);
             }
 
             // Minimal thin rounded AMOLED vertical scrollbar

@@ -20,7 +20,7 @@
 4. Click the notification-area icon to open Settings, preview all 6 themes and 5 sizes, open Transform options, and view About & Legal.
 5. Password fields are intentionally suppressed during automatic selection and never read.
 6. The application runs 100% offline locally; Search and Translate open the chosen website in the default browser only after an explicit click.
-7. Press `Ctrl+Alt+Q` or click `Exit app` in Settings to close the app cleanly.
+7. Press `Ctrl+Alt+Shift+Q` or click `Exit app` in Settings to close the app cleanly.
 
 ## 4. Local WACK (Windows App Certification Kit) Verification
 Run from an **elevated Administrator PowerShell** before Partner Center upload:

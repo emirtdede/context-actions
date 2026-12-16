@@ -132,14 +132,15 @@ pub(super) fn is_enabled() -> bool {
 }
 
 pub(super) fn set_enabled(hwnd: HWND, enabled: bool) {
-    ENABLED.store(enabled, Relaxed);
     let old = PREFERENCES.load(Relaxed);
     let next = if enabled {
         old & !DISABLED_BIT
     } else {
         old | DISABLED_BIT
     };
-    save_preferences(next);
+    if save_preferences(next) {
+        ENABLED.store(enabled, Relaxed);
+    }
     refresh_tray_icon(hwnd);
     super::settings::sync_enabled();
 }
@@ -228,7 +229,7 @@ pub(super) fn is_msix_packaged() -> bool {
     })
 }
 
-fn high_contrast_light_caption() -> bool {
+fn high_contrast_light_surface() -> Option<bool> {
     let mut hc = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -248,13 +249,20 @@ fn high_contrast_light_caption() -> bool {
             let r = bg & 0xFF;
             let g = (bg >> 8) & 0xFF;
             let b = (bg >> 16) & 0xFF;
-            return (r * 299 + g * 587 + b * 114) / 1000 > 128;
+            return Some((r * 299 + g * 587 + b * 114) / 1000 > 128);
         }
     }
-    false
+    None
+}
+
+fn high_contrast_light_caption() -> bool {
+    high_contrast_light_surface().unwrap_or(false)
 }
 
 fn light_taskbar() -> bool {
+    if let Some(hc_light) = high_contrast_light_surface() {
+        return hc_light;
+    }
     read_dword(
         w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
         w!("SystemUsesLightTheme"),
@@ -494,10 +502,12 @@ pub(super) fn refresh_tray_icon(hwnd: HWND) {
 }
 
 pub(super) fn restore_defaults(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32) {
-    save_preferences(DEFAULTS);
-    save_transform_mask(ALL_TRANSFORMS_MASK);
+    if save_preferences(DEFAULTS) {
+        ENABLED.store(true, Relaxed);
+    }
+    // DEFAULTS already stores legacy Preference::Transform = 0, so skip the redundant registry write.
+    save_transform_mask_inner(ALL_TRANSFORMS_MASK, false);
     save_transform_order(default_transform_order());
-    ENABLED.store(true, Relaxed);
     refresh_tray_icon(hwnd);
     if is_msix_packaged() {
         enqueue_msix_startup(MsixStartupOp::Set {
@@ -517,8 +527,7 @@ pub(super) fn toggle_visibility(index: usize) -> bool {
     if (next & 0xFF) == 0 {
         return false;
     }
-    save_preferences(next);
-    true
+    save_preferences(next)
 }
 
 pub(super) fn transform_order() -> [u8; TRANSFORM_COUNT] {
@@ -656,15 +665,21 @@ fn read_transform_order() -> Option<[u8; TRANSFORM_COUNT]> {
 }
 
 fn save_transform_mask(mask: u32) {
+    save_transform_mask_inner(mask, true);
+}
+
+fn save_transform_mask_inner(mask: u32, sync_legacy_pref: bool) {
     let value = mask & ALL_TRANSFORMS_MASK;
     TRANSFORM_MASK.store(value, Relaxed);
-    // Keep legacy single-choice preference synced when exactly one transform is active.
-    let legacy = if value.count_ones() == 1 {
-        value.trailing_zeros() as usize + 1
-    } else {
-        0
-    };
-    Preference::Transform.set(legacy);
+    if sync_legacy_pref {
+        // Keep legacy single-choice preference synced when exactly one transform is active.
+        let legacy = if value.count_ones() == 1 {
+            value.trailing_zeros() as usize + 1
+        } else {
+            0
+        };
+        Preference::Transform.set(legacy);
+    }
     // SAFETY: Only this application's transform selection mask is written to HKCU.
     unsafe {
         let _ = RegSetKeyValueW(
@@ -726,7 +741,7 @@ fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
     (status == ERROR_SUCCESS && bytes == size_of::<u32>() as u32).then_some(value)
 }
 
-fn save_preferences(value: u32) {
+fn save_preferences(value: u32) -> bool {
     // SAFETY: Only this application's settings value is written after a menu choice.
     let status = unsafe {
         RegSetKeyValueW(
@@ -740,6 +755,7 @@ fn save_preferences(value: u32) {
     };
     if status == ERROR_SUCCESS {
         PREFERENCES.store(value, Relaxed);
+        true
     } else {
         let message = if tr() {
             w!("Tercih kaydedilemedi.")
@@ -748,6 +764,7 @@ fn save_preferences(value: u32) {
         };
         // SAFETY: Both strings are static.
         unsafe { MessageBoxW(None, message, w!("Context Actions"), MB_OK | MB_ICONWARNING) };
+        false
     }
 }
 

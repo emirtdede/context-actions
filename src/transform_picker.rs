@@ -562,6 +562,7 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                     Some(Hit::SelectAll) => {
                         STATE.with(|s| s.borrow_mut().pressed = Some(Hit::SelectAll));
+                        SetCapture(hwnd);
                         if menu::all_transforms_selected() {
                             menu::clear_all_transforms();
                         } else {
@@ -573,6 +574,7 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     Some(Hit::ResetOrder) => {
                         if !menu::is_default_transform_order() {
                             STATE.with(|s| s.borrow_mut().pressed = Some(Hit::ResetOrder));
+                            SetCapture(hwnd);
                             menu::reset_transform_order();
                             notify_owner();
                             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -592,11 +594,13 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                     Some(Hit::RowUp(pos)) if menu::move_transform(pos, -1).is_some() => {
                         STATE.with(|s| s.borrow_mut().pressed = Some(Hit::RowUp(pos)));
+                        SetCapture(hwnd);
                         notify_owner();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     Some(Hit::RowDown(pos)) if menu::move_transform(pos, 1).is_some() => {
                         STATE.with(|s| s.borrow_mut().pressed = Some(Hit::RowDown(pos)));
+                        SetCapture(hwnd);
                         notify_owner();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -612,10 +616,8 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     st.dragging = false;
                     (was_d, was_p)
                 });
-                if was_dragging {
-                    let _ = ReleaseCapture();
-                }
                 if was_dragging || was_pressed {
+                    let _ = ReleaseCapture();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)

@@ -39,6 +39,14 @@ use windows_numerics::{Matrix3x2, Vector2};
 const TRANSFORM_CHANGED: u32 = WM_APP + 12;
 const REBUILD_UI: u32 = WM_APP + 13;
 const STARTUP_SYNC: u32 = WM_APP + 14;
+const ID_ENABLED: usize = 310;
+const ID_STARTUP: usize = 311;
+const ID_RESTORE: usize = 312;
+const ID_ABOUT: usize = 313;
+const ID_EXIT: usize = 314;
+const SETTINGS_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
+);
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -270,7 +278,7 @@ pub(super) fn open(owner: HWND) -> Result<()> {
             "Context Actions · Ayarlar",
             "Context Actions · Settings",
         )));
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let style = SETTINGS_STYLE;
         let rect = settings_rect(style);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -312,38 +320,88 @@ pub(super) fn open(owner: HWND) -> Result<()> {
     }
 }
 
-fn settings_rect(style: WINDOW_STYLE) -> RECT {
-    // SAFETY: Read the work area and DPI for the monitor containing the tray click.
+fn compute_settings_size(
+    work_w: i32,
+    work_h: i32,
+    chrome_w: i32,
+    chrome_h: i32,
+    dpi: u32,
+) -> (i32, i32, f64) {
+    let avail_w = f64::from((work_w - chrome_w - 16).max(340));
+    let avail_h = f64::from((work_h - chrome_h - 16).max(360));
+    let scale = (f64::from(dpi.max(96)) / 96.0)
+        .min(avail_w / f64::from(WIDTH))
+        .min(avail_h / f64::from(HEIGHT))
+        .max(0.5);
+    let client_w = (f64::from(WIDTH) * scale).round() as i32;
+    let client_h = (f64::from(HEIGHT) * scale).round() as i32;
+    (client_w + chrome_w, client_h + chrome_h, scale)
+}
+
+unsafe fn settings_window_rect(
+    monitor: HMONITOR,
+    dpi: u32,
+    style: WINDOW_STYLE,
+    anchor: Option<POINT>,
+) -> RECT {
+    // SAFETY: Queries monitor work area and non-client frame metrics for our settings window.
     unsafe {
-        let mut point = POINT::default();
-        let _ = GetCursorPos(&mut point);
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        let mut dpi = 96;
-        let mut vertical = 96;
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
-        let work = info.rcWork;
-        let mut frame = RECT {
-            left: 0,
-            top: 0,
-            right: WIDTH * dpi as i32 / 96,
-            bottom: HEIGHT * dpi as i32 / 96,
+        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
         };
-        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WS_EX_CONTROLPARENT, dpi);
-        let width = (frame.right - frame.left).min((work.right - work.left).max(500));
-        let height = (frame.bottom - frame.top).min((work.bottom - work.top).max(360));
-        let x = work.left + ((work.right - work.left - width) / 2).max(0);
-        let y = work.top + ((work.bottom - work.top - height) / 2).max(0);
+        let eff_dpi = dpi.max(96);
+        let mut chrome = RECT::default();
+        let _ = AdjustWindowRectExForDpi(&mut chrome, style, false, WS_EX_CONTROLPARENT, eff_dpi);
+        let chrome_w = (chrome.right - chrome.left).max(0);
+        let chrome_h = (chrome.bottom - chrome.top).max(0);
+        let (width, height, _) = compute_settings_size(
+            work.right - work.left,
+            work.bottom - work.top,
+            chrome_w,
+            chrome_h,
+            eff_dpi,
+        );
+        let (x, y) = if let Some(pt) = anchor {
+            (
+                pt.x.clamp(work.left, (work.right - width).max(work.left)),
+                pt.y.clamp(work.top, (work.bottom - height).max(work.top)),
+            )
+        } else {
+            (
+                work.left + ((work.right - work.left - width) / 2).max(0),
+                work.top + ((work.bottom - work.top - height) / 2).max(0),
+            )
+        };
         RECT {
             left: x,
             top: y,
             right: x + width,
             bottom: y + height,
         }
+    }
+}
+
+fn settings_rect(style: WINDOW_STYLE) -> RECT {
+    // SAFETY: Read the work area and DPI for the monitor containing the tray click.
+    unsafe {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut dpi = 96;
+        let mut vertical = 96;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
+        settings_window_rect(monitor, dpi, style, None)
     }
 }
 
@@ -401,9 +459,9 @@ fn populate(hwnd: HWND) -> Result<()> {
                     Some(ControlFace::Picker)
                 } else if id == 301 {
                     Some(ControlFace::Swatches)
-                } else if id == 1 || id == 2 || (200..208).contains(&id) {
+                } else if id == ID_ENABLED || id == ID_STARTUP || (200..208).contains(&id) {
                     Some(ControlFace::Check)
-                } else if (3..=5).contains(&id) {
+                } else if (ID_RESTORE..=ID_EXIT).contains(&id) {
                     Some(ControlFace::Button)
                 } else if id != 300 {
                     Some(ControlFace::Label)
@@ -548,7 +606,7 @@ fn populate(hwnd: HWND) -> Result<()> {
         let enabled = control(
             w!("BUTTON"),
             localized(("Etkin", "Enabled")),
-            1,
+            ID_ENABLED,
             check,
             (32, 696, 120, 24),
         )?;
@@ -559,7 +617,7 @@ fn populate(hwnd: HWND) -> Result<()> {
         let startup = control(
             w!("BUTTON"),
             localized(("Windows ile başlat", "Start with Windows")),
-            2,
+            ID_STARTUP,
             check,
             (164, 696, 260, 24),
         )?;
@@ -568,21 +626,21 @@ fn populate(hwnd: HWND) -> Result<()> {
         control(
             w!("BUTTON"),
             localized(("Varsayılanları yükle", "Restore defaults")),
-            3,
+            ID_RESTORE,
             push_style,
             (32, 729, 178, 29),
         )?;
         control(
             w!("BUTTON"),
             localized(("Hakkında", "About")),
-            4,
+            ID_ABOUT,
             push_style,
             (434, 729, 100, 29),
         )?;
         control(
             w!("BUTTON"),
             localized(("Çıkış", "Exit app")),
-            5,
+            ID_EXIT,
             push_style,
             (544, 729, 104, 29),
         )?;
@@ -643,7 +701,7 @@ pub(super) fn sync_enabled() {
     if !hwnd.is_invalid() {
         // SAFETY: Updates only the owned Enabled checkbox inside our live settings window.
         unsafe {
-            if let Ok(check) = GetDlgItem(Some(hwnd), 1) {
+            if let Ok(check) = GetDlgItem(Some(hwnd), ID_ENABLED as i32) {
                 set_check(check, menu::is_enabled());
                 let _ = InvalidateRect(Some(check), None, false);
             }
@@ -1763,6 +1821,20 @@ fn style_combobox_dropdown(combo: HWND, high_contrast: bool) {
         let list = info.hwndList;
         if high_contrast {
             let _ = SetWindowTheme(list, w!(""), None);
+            let dark = 0_i32;
+            let border = COLORREF(DWMWA_COLOR_DEFAULT);
+            let _ = DwmSetWindowAttribute(
+                list,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                list,
+                DWMWA_BORDER_COLOR,
+                (&border as *const COLORREF).cast(),
+                size_of::<COLORREF>() as u32,
+            );
         } else {
             let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
             let dark = 1_i32;
@@ -2210,7 +2282,27 @@ unsafe extern "system" fn themed_control(
                     }
                     return LRESULT(0);
                 }
-                WM_GETDLGCODE => return LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize),
+                WM_GETDLGCODE => {
+                    if lp.0 != 0 {
+                        let msg = &*(lp.0 as *const MSG);
+                        if msg.message == WM_KEYDOWN
+                            && matches!(
+                                VIRTUAL_KEY(msg.wParam.0 as u16),
+                                VK_LEFT
+                                    | VK_RIGHT
+                                    | VK_UP
+                                    | VK_DOWN
+                                    | VK_HOME
+                                    | VK_END
+                                    | VK_SPACE
+                                    | VK_RETURN
+                            )
+                        {
+                            return LRESULT(DLGC_WANTMESSAGE as isize);
+                        }
+                    }
+                    return LRESULT(DLGC_WANTARROWS as isize);
+                }
                 WM_SETFOCUS | WM_KILLFOCUS => {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
@@ -2303,6 +2395,26 @@ unsafe extern "system" fn themed_control(
                 }
                 DefSubclassProc(hwnd, message, wp, lp)
             }
+            WM_GETDLGCODE
+                if id == ControlFace::Button as usize || id == ControlFace::Picker as usize =>
+            {
+                if lp.0 != 0 {
+                    let msg = &*(lp.0 as *const MSG);
+                    if msg.message == WM_KEYDOWN && VIRTUAL_KEY(msg.wParam.0 as u16) == VK_RETURN {
+                        return LRESULT(DLGC_WANTMESSAGE as isize);
+                    }
+                }
+                LRESULT(DLGC_BUTTON as isize)
+            }
+            WM_KEYDOWN
+                if (id == ControlFace::Button as usize || id == ControlFace::Picker as usize)
+                    && VIRTUAL_KEY(wp.0 as u16) == VK_RETURN =>
+            {
+                if (lp.0 & (1 << 30)) == 0 {
+                    SendMessageW(hwnd, BM_CLICK, None, None);
+                }
+                LRESULT(0)
+            }
             WM_SETTEXT if id != ControlFace::Combo as usize => {
                 // Update text via DefWindowProcW so ButtonWndProc never paints classic Win32 white chrome.
                 let result = DefWindowProcW(hwnd, message, wp, lp);
@@ -2378,6 +2490,8 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                             colors.accent
                         } else if is_active {
                             colors.text
+                        } else if colors.high_contrast {
+                            colors.accent
                         } else {
                             rgba(180, 180, 198, 0.72)
                         };
@@ -2400,7 +2514,11 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                         (radius - 1.0 * scale).max(2.0),
                         swatch.top_left,
                         swatch.bottom_right,
-                        rgba(255, 255, 255, 0.22),
+                        if colors.high_contrast {
+                            colors.text
+                        } else {
+                            rgba(255, 255, 255, 0.22)
+                        },
                     );
                 }
             });
@@ -2451,12 +2569,23 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
             renderer.clear(colors.section);
             let focus_width = if colors.high_contrast { 2.0 } else { 1.5 };
             if is_check {
+                if focused {
+                    renderer.fill_round_rect(
+                        d2d_rect(0.5, 0.5, width - 0.5, height - 0.5),
+                        5.0 * scale,
+                        rgba(0, 0, 0, 0.0),
+                        colors.accent,
+                        focus_width,
+                    );
+                }
                 let edge = 16.0 * scale;
-                let left = 1.0 * scale;
+                let left = 3.0 * scale;
                 let top = (height - edge) * 0.5;
                 let box_rect = d2d_rect(left, top, left + edge, top + edge);
                 let fill = if selected {
                     colors.accent
+                } else if colors.high_contrast {
+                    colors.background
                 } else if pressed {
                     colors.control_pressed
                 } else if hovered {
@@ -2464,18 +2593,22 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                 } else {
                     colors.control
                 };
-                let border = if focused || selected {
-                    colors.accent
+                let (border, box_stroke) = if colors.high_contrast {
+                    if selected {
+                        (colors.text, 1.5)
+                    } else if hovered || pressed {
+                        (colors.accent, 2.0)
+                    } else {
+                        (colors.check_outline, 1.25)
+                    }
+                } else if selected {
+                    (colors.accent, 1.0)
+                } else if hovered || pressed {
+                    (colors.accent, 1.25)
                 } else {
-                    colors.check_outline
+                    (colors.check_outline, 1.0)
                 };
-                renderer.fill_round_rect(
-                    box_rect,
-                    4.0 * scale,
-                    fill,
-                    border,
-                    if focused { focus_width } else { 1.0 },
-                );
+                renderer.fill_round_rect(box_rect, 4.0 * scale, fill, border, box_stroke);
                 if selected {
                     let p0 = Vector2 {
                         X: left + edge * 0.24,
@@ -2496,7 +2629,7 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                 renderer.draw_text(
                     &label,
                     &renderer.formats.body,
-                    d2d_rect(left + edge + 8.0 * scale, 0.0, width, height),
+                    d2d_rect(left + edge + 8.0 * scale, 0.0, width - 4.0 * scale, height),
                     colors.text,
                 );
             } else {
@@ -2645,8 +2778,22 @@ fn draw_option(item: &DRAWITEMSTRUCT) {
     let label = (item.itemID != u32::MAX)
         .then(|| option_label(item.hwndItem, item.itemID as usize))
         .flatten();
+    let mut combo_info = COMBOBOXINFO {
+        cbSize: size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Queries the owned ComboBox's dropdown list HWND so target recreation invalidates it.
+    let repaint_hwnd = unsafe {
+        if GetComboBoxInfo(item.hwndItem, &mut combo_info).is_ok()
+            && !combo_info.hwndList.is_invalid()
+        {
+            combo_info.hwndList
+        } else {
+            item.hwndItem
+        }
+    };
     with_renderer(
-        item.hwndItem,
+        repaint_hwnd,
         item.hDC,
         item.rcItem,
         scale,
@@ -2704,13 +2851,13 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
                 } else if notification == BN_CLICKED as usize {
                     match id {
-                        1 => {
+                        ID_ENABLED => {
                             OWNER.with(|owner| {
                                 menu::set_enabled(owner.get(), !menu::is_enabled());
                             });
                             set_check(HWND(lp.0 as _), menu::is_enabled());
                         }
-                        2 => {
+                        ID_STARTUP => {
                             OWNER.with(|owner| {
                                 menu::toggle_startup_async(
                                     owner.get(),
@@ -2721,16 +2868,16 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             });
                             set_check(HWND(lp.0 as _), menu::has_startup_entry());
                         }
-                        3 => {
+                        ID_RESTORE => {
                             OWNER.with(|owner| {
                                 menu::restore_defaults(owner.get(), hwnd, STARTUP_SYNC);
                             });
                             let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
                         }
-                        4 => {
+                        ID_ABOUT => {
                             super::about::open(hwnd);
                         }
-                        5 => OWNER.with(|owner| {
+                        ID_EXIT => OWNER.with(|owner| {
                             let _ = PostMessageW(Some(owner.get()), WM_CLOSE, WPARAM(0), LPARAM(0));
                         }),
                         107 => {
@@ -2759,7 +2906,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             STARTUP_SYNC => {
-                if let Ok(check) = GetDlgItem(Some(hwnd), 2) {
+                if let Ok(check) = GetDlgItem(Some(hwnd), ID_STARTUP as i32) {
                     set_check(check, menu::has_startup_entry());
                     let _ = InvalidateRect(Some(check), None, false);
                 }
@@ -2802,7 +2949,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 draw_option(&*(lp.0 as *const DRAWITEMSTRUCT));
                 LRESULT(1)
             }
-            WM_DRAWITEM if matches!(wp.0, 3..=5 | 107) => {
+            WM_DRAWITEM if matches!(wp.0, ID_RESTORE..=ID_EXIT | 107) => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
                 let face = if wp.0 == 107 {
                     ControlFace::Picker as usize
@@ -2821,7 +2968,18 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                let bounds = &*(lp.0 as *const RECT);
+                let dpi = (wp.0 & 0xffff) as u32;
+                let suggested = &*(lp.0 as *const RECT);
+                let monitor = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+                let bounds = settings_window_rect(
+                    monitor,
+                    dpi,
+                    SETTINGS_STYLE,
+                    Some(POINT {
+                        x: suggested.left,
+                        y: suggested.top,
+                    }),
+                );
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -2975,5 +3133,17 @@ mod tests {
         }
         assert_eq!(size_combo_to_pref(0), 4);
         assert_eq!(size_combo_to_pref(2), 0);
+    }
+
+    #[test]
+    fn settings_window_scaling_preserves_aspect_ratio_and_avoids_dialog_id_collisions() {
+        assert_ne!(ID_ENABLED, IDOK.0 as usize);
+        assert_ne!(ID_STARTUP, IDCANCEL.0 as usize);
+        let (win_w, win_h, scale) = compute_settings_size(1920, 1032, 24, 58, 144);
+        assert!(win_w <= 1920 && win_h <= 1032);
+        let client_w = (win_w - 24) as f64;
+        let client_h = (win_h - 58) as f64;
+        assert!((client_w / f64::from(WIDTH) - scale).abs() < 0.01);
+        assert!((client_h / f64::from(HEIGHT) - scale).abs() < 0.01);
     }
 }
