@@ -1,12 +1,13 @@
 //! Native menus for the toolbar and notification area.
 use super::{REQUESTS, Request, Selection, copy, text};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 use windows::{
     Win32::{
         Foundation::*,
         Globalization::GetUserDefaultUILanguage,
-        System::Registry::*,
+        System::{Registry::*, Threading::GetCurrentThreadId},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -14,6 +15,11 @@ use windows::{
 
 pub(super) const TRAY_EVENT: u32 = WM_APP + 4;
 pub(super) const TOOL_MENU: u32 = WM_APP + 5;
+pub(super) const REPLACE_FEEDBACK: u32 = WM_APP + 6;
+
+thread_local! {
+    static MENU_SOURCE: Cell<Option<HWND>> = const { Cell::new(None) };
+}
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(true);
 const DEFAULTS: u32 = 0xFF;
 static PREFERENCES: AtomicU32 = AtomicU32::new(DEFAULTS);
@@ -127,6 +133,15 @@ impl Menu {
     }
 
     fn choose(&self, hwnd: HWND) -> usize {
+        // SAFETY: The current foreground window is used only as a dismissal reference.
+        let source = unsafe { GetForegroundWindow() };
+        MENU_SOURCE.with(|active| active.set(Some(source)));
+        let result = self.track(hwnd);
+        MENU_SOURCE.with(|active| active.set(None));
+        result
+    }
+
+    fn track(&self, hwnd: HWND) -> usize {
         // SAFETY: hwnd owns the menu invocation; the menu and point remain live through the modal call.
         unsafe {
             let mut place = POINT::default();
@@ -145,6 +160,54 @@ impl Menu {
             .0 as usize
         }
     }
+}
+
+pub(super) fn dismiss_menu_on_click(point: POINT) {
+    if !MENU_SOURCE.with(|active| active.get().is_some()) {
+        return;
+    }
+    // SAFETY: Only a menu on this UI thread counts as an inside click. Never suppress mouse input.
+    unsafe {
+        let hit = WindowFromPoint(point);
+        let mut class = [0_u16; 16];
+        let len = GetClassNameW(hit, &mut class);
+        let inside = len == 6
+            && class[..6] == [35, 51, 50, 55, 54, 56]
+            && GetWindowThreadProcessId(hit, None) == GetCurrentThreadId();
+        if !inside {
+            let _ = EndMenu();
+        }
+    }
+}
+
+pub(super) fn dismiss_menu_on_activation(foreground: HWND) {
+    // A native menu window can receive focus without switching to another app.
+    if MENU_SOURCE.with(|active| active.get().is_some_and(|source| source != foreground))
+        && unsafe { GetWindowThreadProcessId(foreground, None) != GetCurrentThreadId() }
+    {
+        // SAFETY: The WinEvent callback runs on the thread that owns the menu.
+        unsafe {
+            let _ = EndMenu();
+        }
+    }
+}
+
+pub(super) fn replacement_feedback(hwnd: HWND, copied: bool) {
+    let message = match (tr(), copied) {
+        (true, true) => w!("Dönüştürülen metin panoya kopyalandı. Ctrl+V ile yapıştırabilirsin."),
+        (false, true) => w!("The converted text was copied. Press Ctrl+V to paste it."),
+        (true, false) => w!("Metin değiştirilemedi ve sonuç panoya kopyalanamadı."),
+        (false, false) => w!("The text could not be replaced or copied."),
+    };
+    // SAFETY: The strings are static and this function runs on the application's UI thread.
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            message,
+            w!("Context Actions"),
+            MB_OK | MB_ICONINFORMATION,
+        )
+    };
 }
 
 impl Drop for Menu {
@@ -515,13 +578,17 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection) {
                     && data.len() <= 4096
                     && !result.chars().any(char::is_control)
                 {
-                    if let Some(requests) = REQUESTS.get() {
-                        let _ =
-                            requests.try_send(Request::Replace(selection, data, Instant::now()));
+                    let received = REQUESTS.get().is_some_and(|requests| {
+                        requests
+                            .try_send(Request::Replace(selection, data.clone(), Instant::now()))
+                            .is_ok()
+                    });
+                    if !received {
+                        replacement_feedback(hwnd, unsafe { copy(hwnd, &data) });
                     }
                 } else {
                     // SAFETY: The menu declares the copy fallback before the user chooses a transform.
-                    let _ = unsafe { copy(hwnd, &data) };
+                    replacement_feedback(hwnd, unsafe { copy(hwnd, &data) });
                 }
             }
         }

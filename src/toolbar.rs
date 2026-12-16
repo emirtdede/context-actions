@@ -726,12 +726,12 @@ pub(super) fn attribute_allows_editing(value: &mut VARIANT) -> bool {
     }
 }
 
-pub(super) fn send_edit(action: Action, source: isize) {
+pub(super) fn send_edit(action: Action, source: isize) -> bool {
     let key = match action {
         Action::Cut => VK_X,
         Action::Paste => VK_V,
         Action::Delete => VK_DELETE,
-        _ => return,
+        _ => return false,
     };
     let stroke = |vk, flags| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -759,10 +759,10 @@ pub(super) fn send_edit(action: Action, source: isize) {
     } else {
         &inputs
     };
-    dispatch_input(sequence, source);
+    dispatch_input(sequence, source)
 }
 
-pub(super) fn send_replacement(text: &[u16], source: isize) {
+pub(super) fn send_replacement(text: &[u16], source: isize) -> bool {
     let mut inputs = Vec::with_capacity(text.len() * 2);
     for &unit in text {
         for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
@@ -778,10 +778,10 @@ pub(super) fn send_replacement(text: &[u16], source: isize) {
             });
         }
     }
-    dispatch_input(&inputs, source);
+    dispatch_input(&inputs, source)
 }
 
-fn dispatch_input(inputs: &[INPUT], source: isize) {
+fn dispatch_input(inputs: &[INPUT], source: isize) -> bool {
     // SAFETY: This runs only after an explicit click and fresh UIA selection verification.
     // SendInput respects the Windows integrity boundary. Do not inherit user modifiers.
     unsafe {
@@ -790,9 +790,9 @@ fn dispatch_input(inputs: &[INPUT], source: isize) {
             .any(|vk| GetAsyncKeyState(i32::from(vk.0)) < 0)
             || GetForegroundWindow().0 as isize != source
         {
-            return;
+            return false;
         }
-        let _ = SendInput(inputs, size_of::<INPUT>() as i32);
+        SendInput(inputs, size_of::<INPUT>() as i32) as usize == inputs.len()
     }
 }
 
