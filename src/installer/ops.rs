@@ -275,15 +275,16 @@ pub(super) fn validate_install_dir(
         .into());
     }
     // Walk every ancestor component using symlink_metadata (does NOT follow symlinks/junctions)
-    // to block ancestor NTFS junctions, symbolic links, and dangling reparse points.
+    // to block ancestor NTFS junctions, symbolic links, and dangling reparse points, and rebuild
+    // a backslash-normalized PathBuf so HKCU Uninstall/Run entries never store mixed separators.
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    let mut prefix_path = PathBuf::new();
+    let mut normalized = PathBuf::new();
     for comp in path.components() {
-        prefix_path.push(comp);
+        normalized.push(comp);
         if matches!(comp, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(&prefix_path)
+        if let Ok(meta) = fs::symlink_metadata(&normalized)
             && (meta.file_type().is_symlink()
                 || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         {
@@ -295,7 +296,7 @@ pub(super) fn validate_install_dir(
             .into());
         }
     }
-    Ok(path)
+    Ok(normalized)
 }
 
 pub(super) fn pick_folder_dialog(owner: HWND, current: &Path) -> Option<PathBuf> {
@@ -362,9 +363,13 @@ pub(super) fn run_install(
         let tmp_exe = target_dir.join("Context Actions.exe.tmp");
         let copied = fs::copy(&source_exe, &tmp_exe)
             .map_err(|e| format!("Failed to stage executable: {e}"))?;
-        let expected = fs::metadata(&source_exe)
-            .map_err(|e| format!("Failed to read source executable metadata: {e}"))?
-            .len();
+        let expected = match fs::metadata(&source_exe) {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_exe);
+                return Err(format!("Failed to read source executable metadata: {e}"));
+            }
+        };
         if copied != expected {
             let _ = fs::remove_file(&tmp_exe);
             return Err("Staged executable size verification failed.".into());
@@ -372,8 +377,12 @@ pub(super) fn run_install(
         had_existing = target_exe.exists();
         if had_existing {
             let _ = fs::remove_file(&backup_exe);
-            fs::rename(&target_exe, &backup_exe)
-                .map_err(|e| format!("Existing binary is locked and cannot be replaced: {e}"))?;
+            if let Err(e) = fs::rename(&target_exe, &backup_exe) {
+                let _ = fs::remove_file(&tmp_exe);
+                return Err(format!(
+                    "Existing binary is locked and cannot be replaced: {e}"
+                ));
+            }
         }
         if let Err(err) = fs::rename(&tmp_exe, &target_exe) {
             let _ = fs::remove_file(&tmp_exe);
@@ -460,12 +469,14 @@ pub(super) fn run_uninstall(
         let validated_dir = validate_install_dir(&dir, cfg.locale)?;
         let installed_exe = validated_dir.join(EXE_NAME);
         let backup_exe = validated_dir.join("Context Actions.exe.bak");
+        let tmp_exe = validated_dir.join("Context Actions.exe.tmp");
         let self_exe = std::env::current_exe().ok();
         let is_self = self_exe
             .as_ref()
             .is_some_and(|cur| same_path(cur, &installed_exe));
         if is_self {
             let _ = fs::remove_file(&backup_exe);
+            let _ = fs::remove_file(&tmp_exe);
             for doc in DOC_FILES {
                 let _ = fs::remove_file(validated_dir.join(doc));
             }
@@ -476,6 +487,7 @@ pub(super) fn run_uninstall(
                     .map_err(|e| format!("Could not remove installed executable: {e}"))?;
             }
             let _ = fs::remove_file(&backup_exe);
+            let _ = fs::remove_file(&tmp_exe);
             for doc in DOC_FILES {
                 let _ = fs::remove_file(validated_dir.join(doc));
             }

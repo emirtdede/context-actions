@@ -609,15 +609,23 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let (was_dragging, was_pressed) = STATE.with(|s| {
+                let px = i32::from((lp.0 & 0xffff) as i16) as f32;
+                let py = i32::from(((lp.0 >> 16) & 0xffff) as i16) as f32;
+                let (was_dragging, was_pressed, hover_changed) = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     let was_d = st.dragging;
                     let was_p = st.pressed.take().is_some();
                     st.dragging = false;
-                    (was_d, was_p)
+                    let scale = st.scale.max(0.5);
+                    let next_hover = hit_test(px / scale, py / scale, st.scroll);
+                    let h_changed = st.hover != next_hover;
+                    st.hover = next_hover;
+                    (was_d, was_p, h_changed)
                 });
                 if was_dragging || was_pressed {
                     let _ = ReleaseCapture();
+                }
+                if was_dragging || was_pressed || hover_changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -627,8 +635,9 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     let mut st = s.borrow_mut();
                     let was_d = st.dragging;
                     let was_p = st.pressed.take().is_some();
+                    let was_h = st.hover.take().is_some();
                     st.dragging = false;
-                    was_d || was_p
+                    was_d || was_p || was_h
                 });
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1120,7 +1129,7 @@ impl DialogPainter {
                 rgba(245, 245, 247, 1.0)
             };
             let text_muted = if hc {
-                from_colorref(COLORREF(GetSysColor(COLOR_GRAYTEXT)))
+                text_main
             } else {
                 rgba(138, 138, 152, 1.0)
             };
@@ -1220,37 +1229,47 @@ impl DialogPainter {
                         rgba(22, 22, 28, 1.0)
                     };
                     let row_border = if row_focused {
-                        accent
+                        if hc && row_hovered { text_main } else { accent }
                     } else {
                         rgba(0, 0, 0, 0.0)
                     };
                     self.fill_round(row_rc, 7.0, row_fill, row_border);
+                    if hc && row_focused && row_hovered {
+                        self.brush.SetColor(&accent_text);
+                        self.target.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect(
+                                    row_rc.left + 1.5,
+                                    row_rc.top + 1.5,
+                                    row_rc.right - 1.5,
+                                    row_rc.bottom - 1.5,
+                                ),
+                                radiusX: 5.5,
+                                radiusY: 5.5,
+                            },
+                            &self.brush,
+                            1.5,
+                            None,
+                        );
+                    }
                 }
                 // Checkbox
                 let cb_size = 16.0;
                 let cb_left = row_rc.left + 8.0;
                 let cb_top = row_rc.top + (ROW_H - cb_size) * 0.5;
                 let cb_rc = rect(cb_left, cb_top, cb_left + cb_size, cb_top + cb_size);
-                self.fill_round(
-                    cb_rc,
-                    4.0,
-                    if is_selected {
-                        accent
-                    } else if hc {
-                        bg
-                    } else {
-                        rgba(20, 20, 25, 1.0)
-                    },
-                    if is_selected {
-                        accent
-                    } else if hc {
-                        text_main
-                    } else {
-                        rgba(116, 116, 128, 1.0)
-                    },
-                );
+                let (cb_fill, cb_border, check_ink) = if hc && row_hovered {
+                    (bg, accent_text, text_main)
+                } else if is_selected {
+                    (accent, if hc { text_main } else { accent }, accent_text)
+                } else if hc {
+                    (bg, text_main, accent_text)
+                } else {
+                    (rgba(20, 20, 25, 1.0), rgba(116, 116, 128, 1.0), accent_text)
+                };
+                self.fill_round(cb_rc, 4.0, cb_fill, cb_border);
                 if is_selected {
-                    self.brush.SetColor(&accent_text);
+                    self.brush.SetColor(&check_ink);
                     let p0 = Vector2 {
                         X: cb_left + 3.8,
                         Y: cb_top + 8.3,

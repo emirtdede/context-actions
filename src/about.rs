@@ -1163,12 +1163,14 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 let mut action = None;
                 STATE.with(|s| {
                     let mut st = s.borrow_mut();
+                    let scale = st.scale.max(0.5);
+                    let hit = hit_test(px / scale, py / scale, st.scroll, st.viewport_h);
                     if st.dragging {
                         st.dragging = false;
+                        st.hover = hit;
                         release = true;
                     } else if let Some(pressed) = st.pressed.take() {
-                        let scale = st.scale.max(0.5);
-                        let hit = hit_test(px / scale, py / scale, st.scroll, st.viewport_h);
+                        st.hover = hit;
                         if hit == Some(pressed) {
                             action = Some(pressed);
                         }
@@ -1184,7 +1186,12 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                STATE.with(|s| s.borrow_mut().dragging = false);
+                STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.dragging = false;
+                    st.pressed = None;
+                    st.hover = None;
+                });
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }

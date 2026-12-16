@@ -21,6 +21,6 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 - Zero background network traffic, zero telemetry, zero keystroke logging, and zero persistent clipboard history.
-- Automatic suppression of the floating toolbar on UI Automation password fields; explicitly invoked hotkeys (`Ctrl+Alt+Space`) expose only Paste and Delete without reading password text.
+- Automatic suppression of the floating toolbar on UI Automation password fields; explicitly invoked hotkeys (`Ctrl+Alt+Shift+Space`) expose only Paste and Delete without reading password text.
 - Re-verification of the focused element and selection bounds before dispatching Cut, Paste, or Delete keystrokes.
 - Locked dependency graph (`Cargo.lock`) audited with `cargo audit` (0 advisories) and `cargo deny check`.

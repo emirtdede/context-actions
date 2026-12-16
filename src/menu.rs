@@ -501,6 +501,15 @@ pub(super) fn refresh_tray_icon(hwnd: HWND) {
     }
 }
 
+pub(super) fn hotkey_conflict_notice(hwnd: HWND) {
+    let message = if tr() {
+        "Ctrl+Alt+Shift+Space kısayolu başka bir uygulama tarafından kullanılıyor."
+    } else {
+        "The Ctrl+Alt+Shift+Space shortcut is already used by another app."
+    };
+    show_tray_toast(hwnd, message, true);
+}
+
 pub(super) fn restore_defaults(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32) {
     if save_preferences(DEFAULTS) {
         ENABLED.store(true, Relaxed);

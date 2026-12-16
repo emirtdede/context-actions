@@ -152,7 +152,6 @@ pub(super) struct Surface {
     dpi: i32,
     glass: RefCell<Option<glass::Glass>>,
     glass_retry_after: Cell<Option<Instant>>,
-    system_backdrop: bool,
     high_contrast: bool,
     radial: bool,
     content: usize,
@@ -173,7 +172,6 @@ impl Surface {
             dpi: 96,
             glass: RefCell::new(None),
             glass_retry_after: Cell::new(None),
-            system_backdrop: false,
             high_contrast: false,
             radial: false,
             content: 0,
@@ -658,7 +656,11 @@ impl Surface {
                 selection.anchor.y.saturating_sub(height / 2)
             };
             let y = preferred_y.clamp(work.top, work.bottom - height);
-            let x = (selection.anchor.x - width / 2).clamp(work.left, work.right - width);
+            let x = selection
+                .anchor
+                .x
+                .saturating_sub(width / 2)
+                .clamp(work.left, work.right - width);
             self.copied_until = None;
             self.hover = None;
             self.pressed = None;
@@ -916,8 +918,6 @@ impl Surface {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 i32::from(!self.high_contrast && !self.light),
             );
-            let theme = menu::Preference::Theme.get();
-            let transparency = !self.high_contrast && glass::transparency_enabled();
             // The popup is created with WS_EX_NOREDIRECTIONBITMAP so DWM never allocates a GDI
             // redirection bitmap behind the circular wheel; Composition handles every theme,
             // including High Contrast and WARP software fallback.
@@ -938,25 +938,7 @@ impl Surface {
                     }
                 }
             }
-            let using_comp = self.glass.get_mut().is_some();
-            let material = if using_comp {
-                DWMSBT_NONE
-            } else {
-                match (transparency, theme) {
-                    (true, 3) => DWMSBT_MAINWINDOW,
-                    (true, 4) => DWMSBT_TRANSIENTWINDOW,
-                    _ => DWMSBT_NONE,
-                }
-            };
-            let margins = if using_comp {
-                MARGINS::default()
-            } else {
-                MARGINS {
-                    cxLeftWidth: -1,
-                    ..Default::default()
-                }
-            };
-            self.system_backdrop = apply_backdrop(hwnd, material, margins);
+            let _ = apply_backdrop(hwnd, DWMSBT_NONE, MARGINS::default());
             let mut rect = RECT::default();
             if GetClientRect(hwnd, &mut rect).is_ok() {
                 self.update_window_frame(hwnd, rect.right - rect.left, rect.bottom - rect.top);
@@ -1343,13 +1325,11 @@ pub(super) fn icon_paths(action: Action, confirmed: bool) -> &'static [&'static 
     }
 }
 
-pub(super) fn attribute_allows_editing(value: &mut VARIANT) -> bool {
-    // SAFETY: The VARIANT is freshly allocated by UIA and cleared exactly once here.
+pub(super) fn attribute_allows_editing(value: &VARIANT) -> bool {
+    // SAFETY: windows::Win32::System::Variant::VARIANT::drop owns VariantClear on scope exit.
     unsafe {
-        let editable = value.Anonymous.Anonymous.vt == VT_BOOL
-            && VariantToBoolean(value).is_ok_and(|readonly| !readonly.as_bool());
-        let _ = VariantClear(value);
-        editable
+        value.Anonymous.Anonymous.vt == VT_BOOL
+            && VariantToBoolean(value).is_ok_and(|readonly| !readonly.as_bool())
     }
 }
 

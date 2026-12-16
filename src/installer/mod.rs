@@ -1421,7 +1421,10 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 render_layered(hwnd);
                 LRESULT(0)
             }
-            WM_QUERYENDSESSION => LRESULT(1),
+            WM_QUERYENDSESSION => {
+                let busy = STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.worker_busy));
+                LRESULT(isize::from(!busy))
+            }
             WM_ENDSESSION if wp.0 != 0 => {
                 let cleanup_dir = STATE.with(|cell| {
                     cell.borrow_mut()
@@ -1718,6 +1721,7 @@ fn installer_palette(hc: bool) -> InstallerPalette {
 
 struct InstallerPainter {
     factory: ID2D1Factory,
+    write: IDWriteFactory,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     stroke_round: ID2D1StrokeStyle,
@@ -1938,6 +1942,7 @@ impl InstallerPainter {
             }
             Ok(Self {
                 factory,
+                write,
                 target,
                 brush,
                 stroke_round,
@@ -3503,6 +3508,48 @@ impl InstallerPainter {
         }
     }
 
+    fn fit_trailing_input_text(&self, text: &str, max_width: f32) -> String {
+        let measure = |candidate: &str| -> f32 {
+            let wide: Vec<u16> = candidate.encode_utf16().collect();
+            // SAFETY: DirectWrite factory and input_fmt live on this UI thread.
+            unsafe {
+                let Ok(layout) =
+                    self.write
+                        .CreateTextLayout(&wide, &self.input_fmt, 10_000.0, 34.0)
+                else {
+                    return 0.0;
+                };
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics.widthIncludingTrailingWhitespace
+                } else {
+                    0.0
+                }
+            }
+        };
+        if measure(text) <= max_width {
+            return text.to_owned();
+        }
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut lo = 0_usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let byte_idx = chars[mid].0;
+            let candidate = format!("...{}", &text[byte_idx..]);
+            if measure(&candidate) <= max_width {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if lo < chars.len() {
+            format!("...{}", &text[chars[lo].0..])
+        } else {
+            text.to_owned()
+        }
+    }
+
     fn draw_options_sheet(&self, st: &UiState, rtl: bool, pal: &InstallerPalette) {
         let s = st.locale.strings();
         let sheet_y = TITLEBAR_H + (1.0 - st.options_anim) * CARD_H;
@@ -3647,8 +3694,18 @@ impl InstallerPainter {
                 },
             );
         }
+        let path_text_rect = D2D_RECT_F {
+            left: path_r.left + 10.0,
+            top: path_r.top,
+            right: path_r.right - 10.0,
+            bottom: path_r.bottom,
+        };
         let path_display = if st.path_focused && !all_selected {
-            format!("{}|", st.install_dir)
+            let raw = format!("{}|", st.install_dir);
+            self.fit_trailing_input_text(
+                &raw,
+                (path_text_rect.right - path_text_rect.left).max(40.0),
+            )
         } else {
             st.install_dir.clone()
         };
@@ -3656,12 +3713,7 @@ impl InstallerPainter {
         self.draw_text_dir(
             &path_display,
             &self.input_fmt,
-            D2D_RECT_F {
-                left: path_r.left + 10.0,
-                top: path_r.top,
-                right: path_r.right - 10.0,
-                bottom: path_r.bottom,
-            },
+            path_text_rect,
             if all_selected && pal.hc {
                 pal.primary_fg
             } else {
@@ -4026,6 +4078,15 @@ mod tests {
                 Locale::En
             )
             .is_err()
+        );
+        let normalized = validate_install_dir(
+            std::path::Path::new("C:/Users/Public/ContextActions"),
+            Locale::En,
+        )
+        .expect("forward-slash valid path must normalize");
+        assert_eq!(
+            normalized.to_string_lossy(),
+            r"C:\Users\Public\ContextActions"
         );
         assert!(validate_install_dir(&default_install_dir(), Locale::Tr).is_ok());
     }

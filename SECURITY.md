@@ -25,6 +25,6 @@ Please include:
 
 - **Local-first and offline by default:** Context Actions contains no embedded HTTP client and makes zero background network requests.
 - **No telemetry or tracking:** The application does not collect analytics, crash uploads, typed keystrokes, screenshots, or clipboard history.
-- **Password field boundary:** Automatic selection handling suppresses the toolbar when Windows UI Automation marks the focused control as a password field (`UIA_IsPasswordPropertyId`). Explicit caret invocation (`Ctrl+Alt+Space`) offers only Paste and Delete without reading password contents.
+- **Password field boundary:** Automatic selection handling suppresses the toolbar when Windows UI Automation marks the focused control as a password field (`UIA_IsPasswordPropertyId`). Explicit caret invocation (`Ctrl+Alt+Shift+Space`) offers only Paste and Delete without reading password contents.
 - **Explicit clipboard and browser handoff:** Copy writes to the system clipboard only after an explicit click. Search and Translate launch the user-selected external provider in the default browser only upon an explicit click.
 - **Supply-chain controls:** Release builds use `--locked` dependencies verified with `cargo audit` and `cargo deny check`, and portable distributions include a CycloneDX 1.5 SBOM (`sbom.cdx.json`) and `SHA256SUMS.txt`.

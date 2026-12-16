@@ -21,7 +21,8 @@ use windows::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Controls::{
                 BST_CHECKED, COMBOBOXINFO, DRAWITEMSTRUCT, GetComboBoxInfo, MARGINS,
-                MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, SetWindowTheme, WM_MOUSELEAVE,
+                MEASUREITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, SetWindowTheme,
+                WM_MOUSELEAVE,
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
@@ -2440,6 +2441,8 @@ unsafe extern "system" fn themed_control(
                         | WM_ENABLE
                         | WM_KEYDOWN
                         | WM_KEYUP
+                        | WM_CHAR
+                        | WM_MOUSEWHEEL
                         | BM_SETCHECK
                         | BM_SETSTATE
                         | CB_SETCURSEL
@@ -2640,7 +2643,9 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                 } else {
                     colors.control
                 };
-                let border = if focused {
+                let border = if colors.high_contrast && focused && (hovered || pressed) {
+                    colors.text
+                } else if focused {
                     colors.accent
                 } else {
                     colors.outline
@@ -2657,6 +2662,16 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                     border,
                     if focused { focus_width } else { 1.0 },
                 );
+                if colors.high_contrast && focused && (hovered || pressed) {
+                    let inset = 2.0 * scale;
+                    renderer.fill_round_rect(
+                        d2d_rect(inset, inset, width - inset, height - inset),
+                        (6.0 * scale - inset).max(2.0),
+                        rgba(0, 0, 0, 0.0),
+                        colors.accent_text,
+                        1.5,
+                    );
+                }
                 if is_combo {
                     let cx = width - 13.0 * scale;
                     let cy = height * 0.5;
@@ -2761,6 +2776,14 @@ fn option_label(hwnd: HWND, index: usize) -> Option<Vec<u16>> {
 }
 
 fn draw_option(item: &DRAWITEMSTRUCT) {
+    // Closed ComboBox face (ODS_COMBOBOXEDIT) is painted by themed_control's WM_PAINT with
+    // rounded borders and dropdown chevron; defer to full repaint so wheel/type-ahead never
+    // overwrites the closed face with flat dropdown list chrome.
+    if item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0 {
+        // SAFETY: Invalidates only our owned ComboBox child HWND on the UI thread.
+        let _ = unsafe { InvalidateRect(Some(item.hwndItem), None, false) };
+        return;
+    }
     let colors = palette();
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
     let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
@@ -2842,6 +2865,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             OWNER.with(|owner| menu::refresh_tray_icon(owner.get()));
                             let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
                         } else {
+                            let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
                             invalidate_preview(hwnd);
                         }
                     }

@@ -76,7 +76,7 @@ The application is strictly local-first and offline by default. It contains no e
 ### <img src="assets/icons/bolt.svg" width="20" height="20" align="absmiddle" alt="" /> Floating Horizontal Bar & Segmented Radial Wheel
 - **Dual native layouts:** Switch seamlessly between a compact horizontal pill bar and a segmented circular radial wheel.
 - **Second-layer circular sub-wheel:** Opening **More** or **Transform** in radial mode transitions smoothly into a dedicated circular second wheel with paged navigation and zero background bounding artifacts.
-- **Caret hotkey & empty-field support:** Double-click an empty editable field or press `Ctrl+Alt+Space` to summon actions at the current caret; press `Ctrl+Alt+Shift+Q` to quit immediately.
+- **Caret hotkey & empty-field support:** Double-click an empty editable field or press `Ctrl+Alt+Shift+Space` to summon actions at the current caret; press `Ctrl+Alt+Shift+Q` to quit immediately.
 - **Inline feedback:** Clicking Copy displays a brief `Copied` confirmation state directly on the active toolbar before returning to ready state.
 
 ### <img src="assets/icons/palette.svg" width="20" height="20" align="absmiddle" alt="" /> Six Surface Materials, Five Sizes & Live Preview
@@ -92,7 +92,7 @@ The application is strictly local-first and offline by default. It contains no e
 
 ### <img src="assets/icons/shield.svg" width="20" height="20" align="absmiddle" alt="" /> Local-First Privacy & Password Protection
 - **Zero background network traffic:** No analytics, crash uploads, update pings, or background connections.
-- **Password field boundary:** Automatic selection suppresses the toolbar whenever UI Automation reports a password field. Explicit `Ctrl+Alt+Space` invocation exposes only Paste and Delete without reading password contents.
+- **Password field boundary:** Automatic selection suppresses the toolbar whenever UI Automation reports a password field. Explicit `Ctrl+Alt+Shift+Space` invocation exposes only Paste and Delete without reading password contents.
 - **Verified edit dispatch:** Cut, Paste, and Delete re-validate the focused element and selection bounds before dispatching keystrokes.
 - **Explicit browser handoff:** Search (Google, Bing, DuckDuckGo, or Ask every time) and Translate (Google Translate or DeepL to Turkish/English) open in your default browser only after an explicit click.
 
@@ -184,7 +184,7 @@ Context Actions Native/
 
 ```mermaid
 flowchart TD
-    U["User Text Selection or Ctrl+Alt+Space"] --> UIA["Bounded UI Automation COM Worker"]
+    U["User Text Selection or Ctrl+Alt+Shift+Space"] --> UIA["Bounded UI Automation COM Worker"]
     UIA -->|"Password field"| SUP["Suppress Auto-Popup / Safe Paste+Delete Only"]
     UIA -->|"Readable or Editable Selection"| TB["Floating Toolbar / Radial Wheel (Direct2D + Composition)"]
     TB -->|"Copy"| CLIP["System Clipboard (Explicit Click Only)"]
@@ -246,7 +246,7 @@ The compiled executable is emitted at `target\release\context-actions.exe`.
 - **System Tray Controls:** Left-click opens **Settings**; right-click opens the quick menu (**Settings**, **Enabled**, **About**, **Exit**).
 - **Built-in Setup Wizard:** Run `Context Actions.exe --setup` (portable/desktop channel) to install locally with shortcuts and Apps & Features uninstall integration.
 - **Built-in Uninstaller:** Run `Context Actions.exe --uninstall` (or remove from Windows Apps & Features).
-- **Shortcuts:** `Ctrl+Alt+Space` opens actions at the active caret; `Ctrl+Alt+Shift+Q` exits the application cleanly.
+- **Shortcuts:** `Ctrl+Alt+Shift+Space` opens actions at the active caret; `Ctrl+Alt+Shift+Q` exits the application cleanly.
 
 ---
 
@@ -316,7 +316,7 @@ Uygulama varsayılan olarak %100 yerel ve çevrimdışı çalışır. Gömülü 
 ### <img src="assets/icons/bolt.svg" width="20" height="20" align="absmiddle" alt="" /> Yatay Yüzen Çubuk ve Dilimli Radyal Çark
 - **İki yerel düzen:** Kompakt yatay araç çubuğu ile dilimli dairesel radyal çark arasında anında geçiş yapın.
 - **İkinci katman dairesel alt çark:** Radyal düzende **Diğer** veya **Dönüştür** açıldığında arka plan kutusu veya görsel kalıntı olmadan ikinci bir dairesel alt çarka geçilir.
-- **İmleç kısayolu ve boş alan desteği:** Boş düzenlenebilir bir alana çift tıklayın veya `Ctrl+Alt+Space` ile aktif imleçte menüyü çağırın; `Ctrl+Alt+Shift+Q` ile uygulamadan temiz şekilde çıkın.
+- **İmleç kısayolu ve boş alan desteği:** Boş düzenlenebilir bir alana çift tıklayın veya `Ctrl+Alt+Shift+Space` ile aktif imleçte menüyü çağırın; `Ctrl+Alt+Shift+Q` ile uygulamadan temiz şekilde çıkın.
 - **Anlık geri bildirim:** Kopyala tıklandığında menü kapanmadan kısa süreli `Kopyalandı` onayı görünür.
 
 ### <img src="assets/icons/palette.svg" width="20" height="20" align="absmiddle" alt="" /> Altı Yüzey Teması, Beş Boyut ve Canlı Önizleme
@@ -332,7 +332,7 @@ Uygulama varsayılan olarak %100 yerel ve çevrimdışı çalışır. Gömülü 
 
 ### <img src="assets/icons/shield.svg" width="20" height="20" align="absmiddle" alt="" /> Yerel Gizlilik ve Parola Alanı Koruması
 - **Arka plan ağ trafiği yok:** Analitik, hata raporu gönderimi, güncelleme yoklaması veya gizli bağlantı yapılmaz.
-- **Parola alanı sınırı:** UI Automation parola alanı bildirdiğinde otomatik açılma engellenir; `Ctrl+Alt+Space` ile elle çağrıldığında parola okunmadan yalnızca Yapıştır ve Sil sunulur.
+- **Parola alanı sınırı:** UI Automation parola alanı bildirdiğinde otomatik açılma engellenir; `Ctrl+Alt+Shift+Space` ile elle çağrıldığında parola okunmadan yalnızca Yapıştır ve Sil sunulur.
 - **Doğrulanmış düzenleme:** Kes, Yapıştır ve Sil komutları gönderilmeden önce odaklı öğe ve seçim sınırları yeniden doğrulanır.
 - **Açık tarayıcı aktarımı:** Ara ve Çevir işlemleri yalnızca kullanıcı tıkladığında seçili sağlayıcıyı varsayılan tarayıcıda açar.
 

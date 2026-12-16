@@ -10,12 +10,12 @@
 - **Store Signing:** Microsoft Store signs the uploaded MSIX automatically during certification; no third-party code-signing certificate is required for Store submission.
 - **Store Policy 10.8.2 Compliance:** When running with MSIX package identity (`GetCurrentPackageFullName` succeeds), external donation links (`GitHub Sponsors`) are automatically hidden in the About dialog.
 
-## 2. Restricted Capability Justification (`runFullTrust` - 497 chars, <= 500 limit)
-> Context Actions is a floating desktop productivity utility that displays quick text actions (Copy, Cut, Paste, Delete, local text transforms, and user-initiated browser Search/Translate) when the user selects text in other Windows desktop apps. It requires runFullTrust to listen to Windows UI Automation selection events, register a global hotkey (Ctrl+Alt+Space), observe pointer clicks outside the floating bar, and send verified edit actions. No background network requests or telemetry occur.
+## 2. Restricted Capability Justification (`runFullTrust` - 484 chars, <= 500 limit)
+> Context Actions is a floating desktop productivity utility showing quick text actions (Copy, Cut, Paste, Delete, local text transforms, and user-initiated browser Search/Translate) when selecting text in Windows desktop apps. It requires runFullTrust to listen to Windows UI Automation selection events, register a global hotkey (Ctrl+Alt+Shift+Space), observe pointer clicks outside the floating bar, and send verified edit actions. No background network requests or telemetry occur.
 
 ## 3. Notes for Certification (Reviewers)
 1. Launch Context Actions from the Start menu; its monochrome icon appears in the Windows notification area (system tray).
-2. Open Notepad or any text editor, type a sentence, and highlight a word with the mouse (or press `Ctrl+Alt+Space`).
+2. Open Notepad or any text editor, type a sentence, and highlight a word with the mouse (or press `Ctrl+Alt+Shift+Space`).
 3. The floating toolbar / radial wheel appears near the selection. Try Copy, Transform (e.g., Title Case or UPPERCASE), or More -> Copy plain text.
 4. Click the notification-area icon to open Settings, preview all 6 themes and 5 sizes, open Transform options, and view About & Legal.
 5. Password fields are intentionally suppressed during automatic selection and never read.

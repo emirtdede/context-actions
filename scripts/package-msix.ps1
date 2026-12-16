@@ -11,7 +11,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$binInput = if ([IO.Path]::IsPathRooted($Binary)) { $Binary } else { Join-Path $repoRoot $Binary }
+$binInput = if ($PSBoundParameters.ContainsKey("Binary")) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Binary)
+} else {
+    Join-Path $repoRoot $Binary
+}
 $binPath = (Resolve-Path -LiteralPath $binInput).Path
 $binaryBytes = [IO.File]::ReadAllBytes($binPath)
 $peOffset = [BitConverter]::ToInt32($binaryBytes, 0x3c)
@@ -51,7 +55,11 @@ if (-not $makeAppx) { throw "Windows SDK makeappx.exe not found." }
 $makePri = Find-WindowsSdkTool "makepri.exe"
 if (-not $makePri) { throw "Windows SDK makepri.exe not found." }
 
-$destDir = if ([IO.Path]::IsPathRooted($Destination)) { $Destination } else { Join-Path $repoRoot $Destination }
+$destDir = if ($PSBoundParameters.ContainsKey("Destination")) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+} else {
+    Join-Path $repoRoot $Destination
+}
 New-Item -ItemType Directory -Path $destDir -Force | Out-Null
 $stageDir = Join-Path $destDir "msix-stage-$Architecture"
 if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
@@ -118,10 +126,15 @@ if (Test-Path $msixPath) { Remove-Item -LiteralPath $msixPath -Force }
 & $makeAppx.FullName pack /d $stageDir /p $msixPath /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed." }
 
-if ($PfxPath -and (Test-Path $PfxPath)) {
+if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
+    $resolvedPfx = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PfxPath)
+    if (-not (Test-Path -LiteralPath $resolvedPfx)) {
+        throw "Signing certificate not found: $resolvedPfx"
+    }
     $signTool = Find-WindowsSdkTool "signtool.exe"
-    if (-not $signTool) { throw "signtool.exe not found for optional local signing." }
-    $signArgs = @("sign", "/fd", "SHA256", "/a", "/f", $PfxPath)
+    if (-not $signTool) { throw "signtool.exe not found for local signing." }
+    # Do not pass /a alongside /f so local self-signed WACK test certificates sign cleanly.
+    $signArgs = @("sign", "/fd", "SHA256", "/f", $resolvedPfx)
     if ($PfxPassword) { $signArgs += @("/p", $PfxPassword) }
     $signArgs += $msixPath
     & $signTool.FullName @signArgs

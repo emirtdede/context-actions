@@ -609,19 +609,12 @@ impl Glass {
                 }
             }
             if wheel_mode {
-                let (inner_r, outer_r_cfg) = toolbar.wheel_radii();
-                let (center, outer_r) = if wheel_only {
-                    (
-                        Vector2 {
-                            X: logical_w * 0.5,
-                            Y: logical_h * 0.5,
-                        },
-                        (logical_w.min(logical_h) * 0.5).max(1.0),
-                    )
-                } else {
-                    let (cx, cy) = toolbar.wheel_center();
-                    (Vector2 { X: cx, Y: cy }, outer_r_cfg)
+                let (inner_r, _) = toolbar.wheel_radii();
+                let center = Vector2 {
+                    X: logical_w * 0.5,
+                    Y: logical_h * 0.5,
                 };
+                let outer_r = (logical_w.min(logical_h) * 0.5).max(1.0);
                 let count = toolbar.actions.len();
                 let gap = 4.5_f32;
                 let wedge_outer = (outer_r - 1.5).max(inner_r + 4.0);

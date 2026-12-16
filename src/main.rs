@@ -2,7 +2,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -63,6 +66,8 @@ const REFRESH: u32 = WM_APP + 1;
 const ACTIVATE_EXISTING: u32 = WM_APP + 2;
 const MAX_AGE: Duration = Duration::from_millis(650);
 const INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Vellium.ContextActions.SingleInstance");
+const RESTORED_SEQ_VALID: u64 = 1 << 32;
+static LAST_RESTORED_CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct InstanceGuard(HANDLE);
 
@@ -432,17 +437,8 @@ fn main() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
-        let queue = Arc::new(WorkerQueue::new());
-        let _ = REQUESTS.set(Arc::clone(&queue));
-        let target = popup.0 as isize;
-        let worker_handle = std::thread::Builder::new()
-            .name("selection".into())
-            .spawn(move || {
-                // The worker initializes and uses its own MTA; no COM object crosses threads.
-                resolve_events(target, &queue);
-            })
-            .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
-
+        // Install OS hooks BEFORE spawning the UIA worker thread so any startup error cleans up
+        // every owned handle without leaving a detached COM worker running into ExitProcess.
         let hook = SetWinEventHook(
             EVENT_OBJECT_TEXTSELECTIONCHANGED,
             EVENT_OBJECT_TEXTSELECTIONCHANGED,
@@ -453,25 +449,57 @@ fn main() -> windows::core::Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         if hook.is_invalid() {
-            return Err(windows::core::Error::from_thread());
+            let err = windows::core::Error::from_thread();
+            let _ = DestroyWindow(popup);
+            return Err(err);
         }
-        // Include MOD_SHIFT so Ctrl+Alt+Shift+Q never collides with AltGr+Q ('@') on
-        // Turkish-Q, German, and other international keyboard layouts.
+        let mouse_hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(instance), 0) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = UnhookWinEvent(hook);
+                let _ = DestroyWindow(popup);
+                return Err(err);
+            }
+        };
+        let queue = Arc::new(WorkerQueue::new());
+        let _ = REQUESTS.set(Arc::clone(&queue));
+        let target = popup.0 as isize;
+        let worker_handle =
+            match std::thread::Builder::new()
+                .name("selection".into())
+                .spawn(move || {
+                    // The worker initializes and uses its own MTA; no COM object crosses threads.
+                    resolve_events(target, &queue);
+                }) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    let _ = UnhookWindowsHookEx(mouse_hook);
+                    let _ = UnhookWinEvent(hook);
+                    let _ = DestroyWindow(popup);
+                    return Err(windows::core::Error::from_hresult(E_FAIL));
+                }
+            };
+        // Include MOD_SHIFT on both global hotkeys so Ctrl+Alt+Shift+Q and Ctrl+Alt+Shift+Space
+        // never collide with AltGr+Q ('@') or AltGr+Space on Turkish-Q, German, and other
+        // international keyboard layouts.
         let _ = RegisterHotKey(
             Some(popup),
             HOTKEY_EXIT,
             MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
             u32::from(b'Q'),
         );
-        let _ = RegisterHotKey(
+        let show_hotkey_ok = RegisterHotKey(
             Some(popup),
             HOTKEY_SHOW,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
             u32::from(VK_SPACE.0),
-        );
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(instance), 0)?;
+        )
+        .is_ok();
         let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         menu::notify_icon(popup, true);
+        if !show_hotkey_ok && !background {
+            menu::hotkey_conflict_notice(popup);
+        }
         if !background {
             let _ = settings::open(popup);
         }
@@ -683,6 +711,15 @@ enum ClipboardSnapshot {
     ProtectedOrComplex,
 }
 
+impl Drop for ClipboardSnapshot {
+    fn drop(&mut self) {
+        if let Self::Text(text) = self {
+            text.fill(0);
+            std::hint::black_box(text);
+        }
+    }
+}
+
 fn replace_selected_text(
     automation: &IUIAutomation,
     previous: &Selection,
@@ -694,11 +731,11 @@ fn replace_selected_text(
     let mut preserve_existing_clipboard = false;
     if edit_is_current(automation, previous, clicked) {
         if is_browser_window(previous.source) {
-            // Inspect clipboard atomically before mutating it: never clobber non-text items
-            // (images, files), oversized payloads, transiently locked clipboards, or password-
-            // manager secrets tagged with ExcludeClipboardContentFromMonitorProcessing.
+            // Inspect clipboard atomically before mutating it: never clobber rich/non-text items
+            // (HTML, RTF, Excel, images, files), oversized payloads, transiently locked clipboards,
+            // or password-manager entries carrying monitor/history-exclusion formats.
             let snapshot = unsafe { snapshot_clipboard(hwnd) };
-            match snapshot {
+            match &snapshot {
                 ClipboardSnapshot::ProtectedOrComplex => {
                     if toolbar::send_replacement(replacement, previous.source) {
                         return;
@@ -706,29 +743,36 @@ fn replace_selected_text(
                     preserve_existing_clipboard = true;
                 }
                 ClipboardSnapshot::Empty | ClipboardSnapshot::Text(_) => {
+                    let prior = match &snapshot {
+                        ClipboardSnapshot::Text(prev_text) => Some(prev_text.as_slice()),
+                        _ => None,
+                    };
                     if let Some(seq_after) = unsafe { copy_with_privacy(hwnd, replacement, true) } {
-                        copied = true;
                         if toolbar::send_edit(Action::Paste, previous.source) {
                             std::thread::sleep(Duration::from_millis(160));
-                            match snapshot {
-                                ClipboardSnapshot::Text(mut prev_text) => {
-                                    unsafe {
-                                        restore_clipboard_if_unchanged(
-                                            hwnd,
-                                            seq_after,
-                                            Some(&prev_text),
-                                        );
-                                    }
-                                    prev_text.fill(0);
-                                    std::hint::black_box(&prev_text);
-                                }
-                                ClipboardSnapshot::Empty => unsafe {
-                                    restore_clipboard_if_unchanged(hwnd, seq_after, None);
-                                },
-                                ClipboardSnapshot::ProtectedOrComplex => {}
+                            unsafe {
+                                restore_clipboard_if_unchanged(hwnd, seq_after, prior);
                             }
                             return;
                         }
+                        // Paste dispatch failed: replace the temporary privacy-tagged entry with a
+                        // clean user-visible copy (or restore prior clipboard if clean copy fails)
+                        // so ExcludeClipboardContentFromMonitorProcessing is never left behind.
+                        copied = unsafe { copy(hwnd, replacement) };
+                        if !copied {
+                            unsafe {
+                                restore_clipboard_if_unchanged(hwnd, seq_after, prior);
+                            }
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                menu::REPLACE_FEEDBACK,
+                                WPARAM(usize::from(copied)),
+                                LPARAM(0),
+                            );
+                        }
+                        return;
                     }
                 }
             }
@@ -819,7 +863,7 @@ unsafe fn query(
             .is_ok_and(|readonly| !readonly.as_bool())
             || range
                 .GetAttributeValue(UIA_IsReadOnlyAttributeId)
-                .is_ok_and(|mut value| toolbar::attribute_allows_editing(&mut value));
+                .is_ok_and(|value| toolbar::attribute_allows_editing(&value));
         let edit_target = editable.then(|| runtime_id(&element)).flatten();
         let anchor = if text.is_empty() {
             if edit_target.is_none() {
@@ -1251,8 +1295,36 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+fn clipboard_formats_are_plain_text(
+    formats: &[u32],
+    is_own_restored: bool,
+    hist_fmt: u32,
+    cloud_fmt: u32,
+) -> bool {
+    const CF_TEXT: u32 = 1;
+    const CF_OEMTEXT: u32 = 7;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_LOCALE: u32 = 16;
+    let mut has_unicode = false;
+    for &fmt in formats {
+        if fmt == CF_UNICODETEXT {
+            has_unicode = true;
+        } else if matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_LOCALE)
+            || (is_own_restored
+                && ((hist_fmt != 0 && fmt == hist_fmt) || (cloud_fmt != 0 && fmt == cloud_fmt)))
+        {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_unicode
+}
+
 unsafe fn snapshot_clipboard(hwnd: HWND) -> ClipboardSnapshot {
-    // SAFETY: Acquires the clipboard lock once to classify Empty / ProtectedOrComplex / Text.
+    // SAFETY: Acquires the clipboard lock once and enumerates every present format so rich/Office/
+    // HTML/RTF/image/file payloads and password-manager entries (ExcludeClipboardContentFromMonitorProcessing,
+    // Clipboard Viewer Ignore, CanIncludeInClipboardHistory) are never read or overwritten.
     unsafe {
         let owner = IsWindow(Some(hwnd)).as_bool().then_some(hwnd);
         if OpenClipboard(owner).is_err() {
@@ -1262,12 +1334,24 @@ unsafe fn snapshot_clipboard(hwnd: HWND) -> ClipboardSnapshot {
             if CountClipboardFormats() == 0 {
                 return ClipboardSnapshot::Empty;
             }
-            let exclude_fmt =
-                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-            if exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok() {
-                return ClipboardSnapshot::ProtectedOrComplex;
+            let cur_seq = GetClipboardSequenceNumber();
+            let is_own_restored = LAST_RESTORED_CLIPBOARD_SEQ.load(Ordering::Relaxed)
+                == (u64::from(cur_seq) | RESTORED_SEQ_VALID);
+            let hist_fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            let cloud_fmt = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+            let mut formats = Vec::with_capacity(8);
+            let mut fmt = 0_u32;
+            loop {
+                fmt = EnumClipboardFormats(fmt);
+                if fmt == 0 {
+                    break;
+                }
+                if formats.len() >= 128 {
+                    return ClipboardSnapshot::ProtectedOrComplex;
+                }
+                formats.push(fmt);
             }
-            if IsClipboardFormatAvailable(13).is_err() {
+            if !clipboard_formats_are_plain_text(&formats, is_own_restored, hist_fmt, cloud_fmt) {
                 return ClipboardSnapshot::ProtectedOrComplex;
             }
             let Ok(handle) = GetClipboardData(13) else {
@@ -1409,15 +1493,26 @@ unsafe fn restore_clipboard_if_unchanged(hwnd: HWND, expected_seq: u32, prior: O
         let transferred = with_clipboard_owner(hwnd, |owner| {
             let mut moved = false;
             if OpenClipboard(Some(owner)).is_ok() {
-                if GetClipboardSequenceNumber() == expected_seq
-                    && EmptyClipboard().is_ok()
-                    && let Some(mem) = block
-                {
-                    moved = SetClipboardData(13, Some(HANDLE(mem.0))).is_ok();
-                    if moved {
-                        set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
-                        set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
-                        set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+                if GetClipboardSequenceNumber() == expected_seq && EmptyClipboard().is_ok() {
+                    match block {
+                        Some(mem) => {
+                            moved = SetClipboardData(13, Some(HANDLE(mem.0))).is_ok();
+                            if moved {
+                                // Keep normal clipboard monitors working (never attach
+                                // ExcludeClipboardContentFromMonitorProcessing on restore), while
+                                // avoiding duplicate Windows Clipboard History/Cloud entries and
+                                // recording our own restored sequence number for future snapshots.
+                                set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
+                                set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+                                LAST_RESTORED_CLIPBOARD_SEQ.store(
+                                    u64::from(GetClipboardSequenceNumber()) | RESTORED_SEQ_VALID,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                        }
+                        None => {
+                            LAST_RESTORED_CLIPBOARD_SEQ.store(0, Ordering::Relaxed);
+                        }
                     }
                 }
                 let _ = CloseClipboard();
@@ -1633,5 +1728,73 @@ mod click_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn clipboard_classifier_allows_plain_and_own_restore_but_protects_rich_and_secrets() {
+        const HIST: u32 = 0xC101;
+        const CLOUD: u32 = 0xC102;
+        const EXCLUDE: u32 = 0xC103;
+        const KEEPASS_IGNORE: u32 = 0xC104;
+        const HTML_FMT: u32 = 0xC105;
+        const RTF_FMT: u32 = 0xC106;
+
+        // Standard plain text + synthesized Win32 text formats
+        assert!(clipboard_formats_are_plain_text(&[13], false, HIST, CLOUD));
+        assert!(clipboard_formats_are_plain_text(
+            &[13, 1, 7, 16],
+            false,
+            HIST,
+            CLOUD
+        ));
+        // Own restored plain text with history/cloud suppression tags stays transformable
+        assert!(clipboard_formats_are_plain_text(
+            &[13, 1, 7, 16, HIST, CLOUD],
+            true,
+            HIST,
+            CLOUD
+        ));
+        // External password manager using CanIncludeInClipboardHistory must NOT be clobbered
+        assert!(!clipboard_formats_are_plain_text(
+            &[13, HIST],
+            false,
+            HIST,
+            CLOUD
+        ));
+        // Monitor exclusion or KeePass Clipboard Viewer Ignore must be protected even if own flag
+        assert!(!clipboard_formats_are_plain_text(
+            &[13, EXCLUDE],
+            true,
+            HIST,
+            CLOUD
+        ));
+        assert!(!clipboard_formats_are_plain_text(
+            &[13, KEEPASS_IGNORE],
+            false,
+            HIST,
+            CLOUD
+        ));
+        // Rich formats (HTML, RTF, Excel/images/files) coexisting with CF_UNICODETEXT are protected
+        assert!(!clipboard_formats_are_plain_text(
+            &[13, HTML_FMT],
+            false,
+            HIST,
+            CLOUD
+        ));
+        assert!(!clipboard_formats_are_plain_text(
+            &[13, RTF_FMT, 1, 16],
+            false,
+            HIST,
+            CLOUD
+        ));
+        assert!(!clipboard_formats_are_plain_text(
+            &[13, 15],
+            false,
+            HIST,
+            CLOUD
+        )); // CF_HDROP
+        // Missing CF_UNICODETEXT
+        assert!(!clipboard_formats_are_plain_text(&[], false, HIST, CLOUD));
+        assert!(!clipboard_formats_are_plain_text(&[2], false, HIST, CLOUD)); // CF_BITMAP
     }
 }

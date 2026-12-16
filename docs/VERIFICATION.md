@@ -2,26 +2,28 @@
 
 ## Implemented
 
-The portable x64 application includes Windows Composition glass, Dark and
-Light themes, a reduced-motion-aware opening fade, context-based clipboard
-actions, double-click invocation at an empty caret, localized browser-provider
-menus, local transformations, basic text counts, HTTP(S) link opening, and
-notification-area controls with automatically saved customization and opt-in per-user startup.
-It also offers radial layout, multiple sizes and display modes, selectable browser
-providers, visible-action preferences and a direct transformation assignment.
+The pure-Rust Windows 11 application includes Windows Composition glass, six
+floating themes (Windows Glass, Mica, Acrylic, AMOLED Black, Pure White, Dark
+Gray), a reduced-motion-aware opening fade, context-based clipboard actions,
+double-click invocation at an empty caret, global `Ctrl+Alt+Shift+Space` and
+`Ctrl+Alt+Shift+Q` hotkeys, localized browser-provider menus, 27 local Unicode
+transforms with multi-select and custom ordering, basic text counts, HTTP(S)
+link opening, notification-area controls with automatically saved AMOLED
+Settings, opt-in per-user startup (HKCU Run and MSIX `StartupTask`), radial
+wheel with pure circular second-layer sub-wheels, five size presets, three
+display modes, High Contrast support, a built-in 640x420 monochrome Setup and
+Uninstall wizard (`--setup` / `--uninstall`), and local portable ZIP + MSIX
+packaging pipelines.
 
 ## Pending
 
-- An independent installer and uninstall experience, signing, and clean-install
-  qualification.
-- A native settings window with opacity, animation override, action reordering, keyboard shortcut editing,
-  application exclusions and behavior rules.
-- Full keyboard navigation, UI Automation exposure for custom toolbar buttons,
-  speech, richer clipboard formats and explicit paste-as-plain-text.
-- Closing and hover compositor animation, improved positioning when the selected
-  line is near a monitor edge, and session lifecycle coverage.
-- Live application compatibility, actual edit and browser handoff verification,
-  mixed-DPI checks, idle and performance measurements, accessibility review,
-  the 10,000-cycle stress run and the 24-hour test.
-- ARM64 hardware qualification and hosted workflow execution. The local
-  workflow file alone does not establish that its hosted jobs pass.
+- Code signing, Windows App Certification Kit (WACK) verification on an
+  elevated machine, and clean-install qualification.
+- Optional future customization enhancements (opacity slider, animation
+  override, toolbar action reordering, editable shortcuts, per-app exclusions).
+- Full UI Automation provider exposure for custom toolbar buttons and speech
+  announcements.
+- Closing and hover compositor animation and 10,000-cycle / 24-hour endurance
+  stress runs.
+- Physical ARM64 hardware qualification and hosted CI workflow execution. The
+  local workflow file alone does not establish that hosted jobs pass.
