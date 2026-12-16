@@ -68,7 +68,7 @@ pub(super) fn visible(index: usize) -> bool {
 
 pub(super) fn light_surface() -> bool {
     match Preference::Theme.get() {
-        1 => false,
+        1 | 5 => false,
         2 => true,
         _ => {
             read_dword(
@@ -275,7 +275,7 @@ fn migrate_preferences(value: u32) -> u32 {
     let current = (value & THEME) >> 26;
     let theme = match (current, legacy) {
         (0, 1..=2) => legacy,
-        (1..=4, _) => current,
+        (1..=5, _) => current,
         _ => 0,
     };
     (value & !(OLD_THEME | THEME)) | (theme << 26)
@@ -564,6 +564,10 @@ mod tests {
         assert_eq!(
             migrate_preferences(DEFAULTS | (4 << 26)),
             DEFAULTS | (4 << 26)
+        );
+        assert_eq!(
+            migrate_preferences(DEFAULTS | (5 << 26)),
+            DEFAULTS | (5 << 26)
         );
         assert_eq!(migrate_preferences(DEFAULTS | (7 << 26)), DEFAULTS);
     }

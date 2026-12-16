@@ -2,15 +2,20 @@
 use super::{
     menu::{self, Preference},
     text,
-    toolbar::ACTIONS,
+    toolbar::{ACTIONS, Action, apply_backdrop, draw_icon, glass, solid_background},
 };
 use std::cell::Cell;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+            HiDpi::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::{PCWSTR, w},
 };
@@ -18,8 +23,12 @@ use windows::{
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
     static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
 }
+
+// Win32 SS_OWNERDRAW, for the static preview child.
+const PREVIEW_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x000D);
 
 type Label = (&'static str, &'static str);
 const FIELDS: &[(Preference, Label, &[Label])] = &[
@@ -32,6 +41,7 @@ const FIELDS: &[(Preference, Label, &[Label])] = &[
             ("Beyaz", "White"),
             ("Mica", "Mica"),
             ("Acrylic", "Acrylic"),
+            ("Gri", "Gray"),
         ],
     ),
     (
@@ -145,6 +155,7 @@ pub(super) fn open(owner: HWND) -> windows::core::Result<()> {
             return Err(error);
         }
         WINDOW.with(|slot| slot.set(hwnd));
+        apply_theme(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         Ok(())
@@ -170,7 +181,7 @@ fn settings_rect(style: WINDOW_STYLE) -> RECT {
             left: 0,
             top: 0,
             right: 620 * dpi as i32 / 96,
-            bottom: 410 * dpi as i32 / 96,
+            bottom: 506 * dpi as i32 / 96,
         };
         let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WS_EX_CONTROLPARENT, dpi);
         let width = (frame.right - frame.left).min((work.right - work.left).max(500));
@@ -194,7 +205,7 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
         GetClientRect(hwnd, &mut bounds)?;
         let scale = (dpi as f64 / 96.0)
             .min(bounds.right as f64 / 620.0)
-            .min(bounds.bottom as f64 / 410.0);
+            .min(bounds.bottom as f64 / 506.0);
         let px = |value: i32| (f64::from(value) * scale).round() as i32;
         let font = CreateFontW(
             -px(14).max(8),
@@ -263,7 +274,9 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
                 w!("COMBOBOX"),
                 "",
                 100 + index,
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+                WS_TABSTOP
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32),
                 (x, y + 20, 278, 280),
             )?;
             let options = choices.iter().copied().chain(
@@ -304,12 +317,20 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
             )?;
             set_check(item, menu::visible(index));
         }
+        control(
+            w!("STATIC"),
+            localized(("Araç çubuğu önizlemesi", "Toolbar preview")),
+            0,
+            WINDOW_STYLE(0),
+            (24, 346, 465, 19),
+        )?;
+        control(w!("STATIC"), "", 300, PREVIEW_STYLE, (24, 370, 572, 57))?;
         let enabled = control(
             w!("BUTTON"),
             localized(("Etkin", "Enabled")),
             1,
             check,
-            (24, 342, 126, 22),
+            (24, 436, 126, 22),
         )?;
         set_check(
             enabled,
@@ -320,7 +341,7 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
             localized(("Windows ile başlat", "Start with Windows")),
             2,
             check,
-            (157, 342, 250, 22),
+            (157, 436, 250, 22),
         )?;
         set_check(startup, menu::has_startup_entry());
         control(
@@ -328,21 +349,21 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
             localized(("Varsayılanları yükle", "Restore defaults")),
             3,
             WS_TABSTOP,
-            (24, 374, 172, 26),
+            (24, 468, 172, 26),
         )?;
         control(
             w!("BUTTON"),
             localized(("Hakkında", "About")),
             4,
             WS_TABSTOP,
-            (394, 374, 96, 26),
+            (394, 468, 96, 26),
         )?;
         control(
             w!("BUTTON"),
             localized(("Çıkış", "Exit app")),
             5,
             WS_TABSTOP,
-            (498, 374, 98, 26),
+            (498, 468, 98, 26),
         )?;
     }
     Ok(())
@@ -364,6 +385,7 @@ fn rebuild(hwnd: HWND) {
         )));
         let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
         let _ = populate(hwnd);
+        apply_theme(hwnd);
     }
 }
 
@@ -389,6 +411,227 @@ pub(super) fn dispatch(message: &mut MSG) -> bool {
     !hwnd.is_invalid() && unsafe { IsDialogMessageW(hwnd, message).as_bool() }
 }
 
+#[derive(Clone, Copy)]
+struct Palette {
+    background: COLORREF,
+    text: COLORREF,
+    control: COLORREF,
+    preview: COLORREF,
+}
+
+fn system_palette() -> Palette {
+    // SAFETY: Read system colors without modifying Windows settings.
+    unsafe {
+        Palette {
+            background: COLORREF(GetSysColor(COLOR_WINDOW)),
+            text: COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
+            control: COLORREF(GetSysColor(COLOR_WINDOW)),
+            preview: COLORREF(GetSysColor(COLOR_BTNFACE)),
+        }
+    }
+}
+
+fn palette() -> Palette {
+    PALETTE.with(|colors| colors.get().unwrap_or_else(system_palette))
+}
+
+fn apply_theme(hwnd: HWND) {
+    // SAFETY: The settings HWND is owned by this thread and attribute arguments are sized correctly.
+    unsafe {
+        let mut contrast = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        let high_contrast = SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some((&mut contrast as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && contrast.dwFlags.contains(HCF_HIGHCONTRASTON);
+        let theme = Preference::Theme.get();
+        let light = menu::light_surface();
+        let transparent = !high_contrast && glass::transparency_enabled();
+        let material = match (transparent, theme) {
+            (true, 0 | 4) => DWMSBT_TRANSIENTWINDOW,
+            (true, 3) => DWMSBT_MAINWINDOW,
+            _ => DWMSBT_NONE,
+        };
+        let dark_title = i32::from(!high_contrast && !light);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_title as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let glass = apply_backdrop(hwnd, material);
+        let colors = if high_contrast {
+            system_palette()
+        } else {
+            Palette {
+                background: if glass {
+                    COLORREF(0)
+                } else {
+                    solid_background(theme, light)
+                },
+                text: if light {
+                    COLORREF(0x181818)
+                } else {
+                    COLORREF(0xF5F5F5)
+                },
+                control: if light {
+                    COLORREF(0xF8F8F8)
+                } else {
+                    COLORREF(0x343434)
+                },
+                preview: if light {
+                    COLORREF(0xEDEDED)
+                } else {
+                    COLORREF(0x282828)
+                },
+            }
+        };
+        PALETTE.with(|palette| palette.set(Some(colors)));
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+fn invalidate_preview(hwnd: HWND) {
+    // SAFETY: The preview is an owned standard static child window.
+    if let Ok(preview) = unsafe { GetDlgItem(Some(hwnd), 300) } {
+        let _ = unsafe { InvalidateRect(Some(preview), None, true) };
+    }
+}
+
+fn brush(dc: HDC, color: COLORREF) -> HBRUSH {
+    // SAFETY: The stock brush is never deleted; its color is scoped to this DC.
+    unsafe {
+        let _ = SetDCBrushColor(dc, color);
+        HBRUSH(GetStockObject(DC_BRUSH).0)
+    }
+}
+
+fn draw_preview(item: &DRAWITEMSTRUCT) {
+    let colors = palette();
+    let format = DT_VCENTER | DT_SINGLELINE | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    let actions: Vec<_> = ACTIONS
+        .into_iter()
+        .enumerate()
+        .filter(|&(index, action)| {
+            menu::visible(index) && (action != Action::Translate || !menu::visible(7))
+        })
+        .map(|(_, action)| action)
+        .collect();
+    let area = item.rcItem;
+    let dc = item.hDC;
+    // SAFETY: DRAWITEMSTRUCT and its DC are valid during WM_DRAWITEM.
+    unsafe {
+        FillRect(dc, &area, brush(dc, colors.preview));
+        let old_font = SelectObject(dc, FONT.with(Cell::get).into());
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, colors.text);
+        if actions.is_empty() {
+            let mut message: Vec<_> = localized(("Görünür işlem yok", "No visible actions"))
+                .encode_utf16()
+                .collect();
+            let mut bounds = area;
+            DrawTextW(dc, &mut message, &mut bounds, format);
+        } else {
+            let step = (area.right - area.left - 8) / actions.len() as i32;
+            let mode = Preference::Content.get();
+            let pen = CreatePen(PS_SOLID, 1, colors.text);
+            let old_pen = SelectObject(dc, pen.into());
+            for (index, action) in actions.into_iter().enumerate() {
+                let left = area.left + 4 + step * index as i32;
+                let mut bounds = RECT {
+                    left,
+                    top: area.top + 4,
+                    right: left + step - 1,
+                    bottom: area.bottom - 4,
+                };
+                FillRect(dc, &bounds, brush(dc, colors.control));
+                if mode != 2 {
+                    let y = if mode == 1 {
+                        (bounds.top + bounds.bottom - 20) / 2
+                    } else {
+                        bounds.top + 3
+                    };
+                    draw_icon(dc, action, false, left + (step - 20) / 2, y, |value| value);
+                }
+                if mode != 1 {
+                    if mode == 0 {
+                        bounds.top += 22;
+                    }
+                    let mut label: Vec<_> =
+                        action.label(menu::tr(), false).encode_utf16().collect();
+                    DrawTextW(dc, &mut label, &mut bounds, format);
+                }
+            }
+            let _ = SelectObject(dc, old_pen);
+            let _ = DeleteObject(pen.into());
+        }
+        let _ = SelectObject(dc, old_font);
+    }
+}
+
+fn draw_option(item: &DRAWITEMSTRUCT) {
+    let colors = palette();
+    let dc = item.hDC;
+    let mut bounds = item.rcItem;
+    // SAFETY: The control owns the DC and copies its selected item label synchronously.
+    unsafe {
+        let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let background = if selected {
+            COLORREF(GetSysColor(COLOR_HIGHLIGHT))
+        } else {
+            colors.control
+        };
+        let text = if selected {
+            COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
+        } else {
+            colors.text
+        };
+        FillRect(dc, &bounds, brush(dc, background));
+        if item.itemID != u32::MAX {
+            let index = WPARAM(item.itemID as usize);
+            let length = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, Some(index), None).0;
+            if (0..512).contains(&length) {
+                let mut label = vec![0_u16; length as usize + 1];
+                if SendMessageW(
+                    item.hwndItem,
+                    CB_GETLBTEXT,
+                    Some(index),
+                    Some(LPARAM(label.as_mut_ptr() as isize)),
+                )
+                .0 >= 0
+                {
+                    let old_font = SelectObject(dc, FONT.with(Cell::get).into());
+                    let _ = SetBkMode(dc, TRANSPARENT);
+                    let _ = SetTextColor(dc, text);
+                    bounds.left += 6;
+                    bounds.right -= 4;
+                    DrawTextW(
+                        dc,
+                        &mut label[..length as usize],
+                        &mut bounds,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                    let _ = SelectObject(dc, old_font);
+                }
+            }
+        }
+        if item.itemState.0 & ODS_FOCUS.0 != 0 {
+            let _ = DrawFocusRect(dc, &item.rcItem);
+        }
+    }
+}
+
 extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: This procedure handles messages only for our settings HWND.
     unsafe {
@@ -404,6 +647,10 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         pref.set(selected as usize);
                         if id == 101 {
                             rebuild(hwnd);
+                        } else if id == 100 {
+                            apply_theme(hwnd);
+                        } else {
+                            invalidate_preview(hwnd);
                         }
                     }
                 } else if notification == BN_CLICKED as usize {
@@ -433,17 +680,49 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         200..=207 => {
                             menu::toggle_visibility(id - 200);
                             set_check(HWND(lp.0 as _), menu::visible(id - 200));
+                            invalidate_preview(hwnd);
                         }
                         _ => {}
                     }
                 }
                 LRESULT(0)
             }
-            WM_CTLCOLORSTATIC => {
+            WM_ERASEBKGND => {
                 let dc = HDC(wp.0 as _);
-                let _ = SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                let _ = SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+                let mut bounds = RECT::default();
+                if GetClientRect(hwnd, &mut bounds).is_ok() {
+                    FillRect(dc, &bounds, brush(dc, palette().background));
+                }
+                LRESULT(1)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let dc = HDC(wp.0 as _);
+                let colors = palette();
+                let background = if matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+                    colors.control
+                } else {
+                    colors.background
+                };
+                let _ = SetTextColor(dc, colors.text);
+                let _ = SetBkColor(dc, background);
+                LRESULT(brush(dc, background).0 as isize)
+            }
+            WM_MEASUREITEM if (100..108).contains(&wp.0) => {
+                let measure = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
+                measure.itemHeight = 20 * GetDpiForWindow(hwnd).max(96) / 96;
+                LRESULT(1)
+            }
+            WM_DRAWITEM if (100..108).contains(&wp.0) => {
+                draw_option(&*(lp.0 as *const DRAWITEMSTRUCT));
+                LRESULT(1)
+            }
+            WM_DRAWITEM if wp.0 == 300 => {
+                draw_preview(&*(lp.0 as *const DRAWITEMSTRUCT));
+                LRESULT(1)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+                apply_theme(hwnd);
+                LRESULT(0)
             }
             WM_DPICHANGED => {
                 let bounds = &*(lp.0 as *const RECT);
@@ -463,6 +742,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 let _ = EnumChildWindows(Some(hwnd), Some(destroy_child), LPARAM(0));
                 release_font();
                 WINDOW.with(|slot| slot.set(HWND::default()));
+                PALETTE.with(|colors| colors.set(None));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),

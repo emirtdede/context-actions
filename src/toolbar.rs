@@ -5,7 +5,7 @@ use std::{
 };
 
 #[path = "glass.rs"]
-mod glass;
+pub(super) mod glass;
 use windows::{
     Win32::{
         Foundation::*,
@@ -647,20 +647,7 @@ impl Surface {
                 (true, 4) => DWMSBT_TRANSIENTWINDOW,
                 _ => DWMSBT_NONE,
             };
-            self.system_backdrop = material != DWMSBT_NONE
-                && set(DWMWA_SYSTEMBACKDROP_TYPE, material.0).is_ok()
-                && DwmExtendFrameIntoClientArea(
-                    hwnd,
-                    &MARGINS {
-                        cxLeftWidth: -1,
-                        ..Default::default()
-                    },
-                )
-                .is_ok();
-            if !self.system_backdrop {
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
-                let _ = set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
-            }
+            self.system_backdrop = apply_backdrop(hwnd, material);
         }
     }
 
@@ -716,11 +703,7 @@ impl Surface {
             } else if self.high_contrast {
                 COLORREF(GetSysColor(COLOR_WINDOW))
             } else {
-                if light {
-                    rgb(255, 255, 255)
-                } else {
-                    rgb(0, 0, 0)
-                }
+                solid_background(menu::Preference::Theme.get(), light)
             };
             let _ = SetDCBrushColor(dc, background);
             FillRect(dc, &paint.rcPaint, brush);
@@ -965,11 +948,58 @@ fn action_available(action: Action, has_text: bool, editable: bool, clipboard_te
     }
 }
 
+pub(super) fn solid_background(theme: usize, light: bool) -> COLORREF {
+    if theme == 5 {
+        rgb(28, 28, 28)
+    } else if light {
+        rgb(255, 255, 255)
+    } else {
+        rgb(0, 0, 0)
+    }
+}
+
+pub(super) fn apply_backdrop(hwnd: HWND, material: DWM_SYSTEMBACKDROP_TYPE) -> bool {
+    // SAFETY: Only the supplied app window is updated, with correctly sized DWM arguments.
+    unsafe {
+        let set = |value: DWM_SYSTEMBACKDROP_TYPE| {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&value.0 as *const i32).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+        if material != DWMSBT_NONE
+            && set(material).is_ok()
+            && DwmExtendFrameIntoClientArea(
+                hwnd,
+                &MARGINS {
+                    cxLeftWidth: -1,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        {
+            return true;
+        }
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+        let _ = set(DWMSBT_NONE);
+        false
+    }
+}
+
 const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
     COLORREF(red | green << 8 | blue << 16)
 }
 
-fn draw_icon(dc: HDC, action: Action, confirmed: bool, x: i32, y: i32, px: impl Fn(i32) -> i32) {
+pub(super) fn draw_icon(
+    dc: HDC,
+    action: Action,
+    confirmed: bool,
+    x: i32,
+    y: i32,
+    px: impl Fn(i32) -> i32,
+) {
     let paths = icon_paths(action, confirmed);
     // SAFETY: Each path is a small initialized point slice borrowed for the GDI call.
     for path in paths {

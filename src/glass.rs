@@ -345,7 +345,7 @@ impl Glass {
     }
 }
 
-pub(super) fn transparency_enabled() -> bool {
+pub(crate) fn transparency_enabled() -> bool {
     let mut value = 1_u32;
     let mut len = size_of::<u32>() as u32;
     // SAFETY: RegGetValueW only reads one DWORD into a correctly sized local buffer.

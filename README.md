@@ -30,7 +30,10 @@ The Transform and More panels open next to the toolbar and use its material.
 Changes save automatically. Choose the theme, language, horizontal or radial
 layout, icon and label display, size, visible actions, and browser providers.
 Transform can open its menu or run one assigned operation directly.
-The theme menu also includes native Windows Mica and Desktop Acrylic.
+The six themes apply to both the settings window and the toolbar. The settings window
+previews the visible actions. Windows Glass uses a host backdrop on the toolbar
+and a DWM glass surface in settings. Mica, Acrylic, Black, White, and Gray are
+also available.
 Defaults are Windows Glass, system language, horizontal layout, icon and label,
 normal size, Google Search, and Google Translate to Turkish. When transparency
 is disabled, Windows Glass follows the system's light or dark appearance.
