@@ -13,7 +13,7 @@ use windows::{
         System::{DataExchange::IsClipboardFormatAvailable, Variant::*},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::WM_MOUSELEAVE,
+            Controls::{MARGINS, WM_MOUSELEAVE},
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -84,6 +84,7 @@ pub(super) struct Surface {
     dpi: i32,
     glass: RefCell<Option<glass::Glass>>,
     attempted_glass: bool,
+    system_backdrop: bool,
     high_contrast: bool,
     radial: bool,
     content: usize,
@@ -103,6 +104,7 @@ impl Surface {
             dpi: 96,
             glass: RefCell::new(None),
             attempted_glass: false,
+            system_backdrop: false,
             high_contrast: false,
             radial: false,
             content: 0,
@@ -359,9 +361,9 @@ impl Surface {
                 i32::from(!self.high_contrast && !self.light),
             );
             let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
-            let enabled = !self.high_contrast
-                && menu::Preference::Theme.get() == 0
-                && glass::transparency_enabled();
+            let theme = menu::Preference::Theme.get();
+            let transparency = !self.high_contrast && glass::transparency_enabled();
+            let enabled = transparency && theme == 0;
             if enabled && !self.attempted_glass {
                 self.attempted_glass = true;
                 *self.glass.get_mut() = glass::Glass::new(hwnd).ok();
@@ -370,6 +372,25 @@ impl Surface {
                 if let Some(surface) = self.glass.get_mut().take() {
                     surface.detach(hwnd);
                 }
+            }
+            let material = match (transparency, theme) {
+                (true, 3) => DWMSBT_MAINWINDOW,
+                (true, 4) => DWMSBT_TRANSIENTWINDOW,
+                _ => DWMSBT_NONE,
+            };
+            self.system_backdrop = material != DWMSBT_NONE
+                && set(DWMWA_SYSTEMBACKDROP_TYPE, material.0).is_ok()
+                && DwmExtendFrameIntoClientArea(
+                    hwnd,
+                    &MARGINS {
+                        cxLeftWidth: -1,
+                        ..Default::default()
+                    },
+                )
+                .is_ok();
+            if !self.system_backdrop {
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+                let _ = set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
             }
         }
     }
@@ -420,7 +441,10 @@ impl Surface {
                     rgb(244, 244, 247)
                 }
             };
-            let background = if self.high_contrast {
+            // Black leaves the extended client frame clear for the DWM material.
+            let background = if self.system_backdrop {
+                COLORREF(0)
+            } else if self.high_contrast {
                 COLORREF(GetSysColor(COLOR_WINDOW))
             } else {
                 if light {

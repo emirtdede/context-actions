@@ -29,6 +29,7 @@ Click the Context Actions notification-area icon to open the settings menu.
 Changes save automatically. Choose the theme, language, horizontal or radial
 layout, icon and label display, size, visible actions, and browser providers.
 Transform can open its menu or run one assigned operation directly.
+The theme menu also includes native Windows Mica and Desktop Acrylic.
 Defaults are Windows Glass, system language, horizontal layout, icon and label,
 normal size, Google Search, and Google Translate to Turkish. When transparency
 is disabled, Windows Glass follows the system's light or dark appearance.

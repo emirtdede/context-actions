@@ -33,7 +33,7 @@ pub(super) enum Preference {
 impl Preference {
     fn field(self) -> (u32, u32) {
         match self {
-            Self::Theme => (8, 3),
+            Self::Theme => (26, 7),
             Self::Language => (10, 3),
             Self::Layout => (12, 1),
             Self::Content => (13, 3),
@@ -199,6 +199,8 @@ pub(super) fn tray_menu(hwnd: HWND) {
             ("Windows Cam", "Windows Glass"),
             ("Siyah", "Black"),
             ("Beyaz", "White"),
+            ("Mica", "Mica"),
+            ("Acrylic", "Acrylic"),
         ],
     );
     menu.choices(
@@ -308,7 +310,7 @@ pub(super) fn tray_menu(hwnd: HWND) {
                 toggle_startup(hwnd, true);
             }
         }
-        value @ 10..=12 => Preference::Theme.set(value - 10),
+        value @ 10..=14 => Preference::Theme.set(value - 10),
         value @ 20..=22 => Preference::Language.set(value - 20),
         value @ 30..=31 => Preference::Layout.set(value - 30),
         value @ 40..=42 => Preference::Content.set(value - 40),
@@ -331,10 +333,23 @@ fn checked(value: bool) -> MENU_ITEM_FLAGS {
 
 pub(super) fn load_settings() {
     if let Some(value) = read_dword(SETTINGS_KEY, w!("Preferences")) {
-        PREFERENCES.store(value, Relaxed);
+        PREFERENCES.store(migrate_preferences(value), Relaxed);
     } else if let Some(value @ 0..=2) = read_dword(SETTINGS_KEY, w!("Theme")) {
-        PREFERENCES.store(DEFAULTS | (value << 8), Relaxed);
+        PREFERENCES.store(migrate_preferences(DEFAULTS | (value << 8)), Relaxed);
     }
+}
+
+fn migrate_preferences(value: u32) -> u32 {
+    const OLD_THEME: u32 = 3 << 8;
+    const THEME: u32 = 7 << 26;
+    let legacy = (value & OLD_THEME) >> 8;
+    let current = (value & THEME) >> 26;
+    let theme = match (current, legacy) {
+        (0, 1..=2) => legacy,
+        (1..=4, _) => current,
+        _ => 0,
+    };
+    (value & !(OLD_THEME | THEME)) | (theme << 26)
 }
 
 fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
@@ -594,6 +609,21 @@ fn open_browser(hwnd: HWND, url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_migration_preserves_legacy_preferences_and_defaults_to_glass() {
+        let layout = 1 << 12;
+        assert_eq!(migrate_preferences(DEFAULTS), DEFAULTS);
+        assert_eq!(
+            migrate_preferences(DEFAULTS | layout | (2 << 8)),
+            DEFAULTS | layout | (2 << 26)
+        );
+        assert_eq!(
+            migrate_preferences(DEFAULTS | (4 << 26)),
+            DEFAULTS | (4 << 26)
+        );
+        assert_eq!(migrate_preferences(DEFAULTS | (7 << 26)), DEFAULTS);
+    }
 
     #[test]
     fn links_accept_only_http_with_no_credentials_or_control_characters() {
