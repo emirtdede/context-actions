@@ -12,8 +12,10 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
+            Controls::{BST_CHECKED, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED},
             HiDpi::*,
+            Input::KeyboardAndMouse::GetFocus,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -248,6 +250,18 @@ fn populate(hwnd: HWND) -> windows::core::Result<()> {
                     Some(WPARAM(font.0 as usize)),
                     Some(LPARAM(1)),
                 );
+                let custom = if (100..108).contains(&id) {
+                    Some(ControlFace::Combo)
+                } else if id == 1 || id == 2 || (200..208).contains(&id) {
+                    Some(ControlFace::Check)
+                } else if (3..=5).contains(&id) {
+                    Some(ControlFace::Button)
+                } else {
+                    None
+                };
+                if let Some(kind) = custom {
+                    let _ = SetWindowSubclass(child, Some(themed_control), kind as usize, 0);
+                }
                 Ok::<HWND, windows::core::Error>(child)
             };
         control(
@@ -580,51 +594,279 @@ fn draw_preview(item: &DRAWITEMSTRUCT) {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ControlFace {
+    Combo = 1,
+    Check,
+    Button,
+}
+
+unsafe extern "system" fn themed_control(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: The subclass is installed only on this settings window's native controls.
+    unsafe {
+        match message {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                paint_control(hwnd, dc, id);
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT => {
+                paint_control(hwnd, HDC(wp.0 as _), id);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(themed_control), id);
+                DefSubclassProc(hwnd, message, wp, lp)
+            }
+            _ => {
+                let result = DefSubclassProc(hwnd, message, wp, lp);
+                if matches!(
+                    message,
+                    WM_SETFOCUS
+                        | WM_KILLFOCUS
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_KEYDOWN
+                        | WM_KEYUP
+                        | BM_SETCHECK
+                        | BM_SETSTATE
+                        | CB_SETCURSEL
+                        | CB_SHOWDROPDOWN
+                ) {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                result
+            }
+        }
+    }
+}
+
+fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
+    let colors = palette();
+    // SAFETY: hwnd, its message and painting DC are owned by our native subclass.
+    unsafe {
+        let mut bounds = RECT::default();
+        if GetClientRect(hwnd, &mut bounds).is_err() {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let px = |value: i32| (value * dpi / 96).max(1);
+        let labeled = id != ControlFace::Combo as usize;
+        let check = id == ControlFace::Check as usize;
+        let state = if labeled {
+            SendMessageW(hwnd, BM_GETSTATE, None, None).0
+        } else {
+            0
+        };
+        let focused = GetFocus() == hwnd;
+        let selected = state & BST_CHECKED.0 as isize != 0;
+        let pressed = state & BST_PUSHED as isize != 0;
+        let accent = COLORREF(GetSysColor(COLOR_HIGHLIGHT));
+        let outline = if focused {
+            accent
+        } else if menu::light_surface() {
+            COLORREF(0x929292)
+        } else {
+            COLORREF(0x6A6A6A)
+        };
+        FillRect(dc, &bounds, brush(dc, colors.background));
+        let mut label_rect = bounds;
+        let style = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let label = if labeled {
+            let mut text = [0_u16; 160];
+            let len = GetWindowTextW(hwnd, &mut text).max(0) as usize;
+            text[..len].to_vec()
+        } else {
+            let item = SendMessageW(hwnd, CB_GETCURSEL, None, None).0;
+            if item >= 0 {
+                option_label(hwnd, item as usize).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        if check {
+            let edge = px(14);
+            let top = (bounds.bottom - edge) / 2;
+            let box_rect = RECT {
+                left: px(1),
+                top,
+                right: px(1) + edge,
+                bottom: top + edge,
+            };
+            round_surface(
+                dc,
+                box_rect,
+                px(4),
+                if selected { accent } else { colors.control },
+                outline,
+            );
+            if selected {
+                let mark = [
+                    POINT {
+                        x: box_rect.left + px(3),
+                        y: top + px(7),
+                    },
+                    POINT {
+                        x: box_rect.left + px(6),
+                        y: top + px(10),
+                    },
+                    POINT {
+                        x: box_rect.left + px(11),
+                        y: top + px(4),
+                    },
+                ];
+                let pen = CreatePen(PS_SOLID, px(2), COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT)));
+                let old = SelectObject(dc, pen.into());
+                let _ = Polyline(dc, &mark);
+                let _ = SelectObject(dc, old);
+                let _ = DeleteObject(pen.into());
+            }
+            label_rect.left += px(23);
+        } else {
+            bounds.right -= 1;
+            bounds.bottom -= 1;
+            round_surface(
+                dc,
+                bounds,
+                px(9),
+                if pressed {
+                    colors.preview
+                } else {
+                    colors.control
+                },
+                outline,
+            );
+            if !labeled {
+                let x = bounds.right - px(13);
+                let y = bounds.bottom / 2;
+                let pen = CreatePen(PS_SOLID, px(1), colors.text);
+                let old = SelectObject(dc, pen.into());
+                let _ = Polyline(
+                    dc,
+                    &[
+                        POINT {
+                            x: x - px(4),
+                            y: y - px(2),
+                        },
+                        POINT { x, y: y + px(2) },
+                        POINT {
+                            x: x + px(4),
+                            y: y - px(2),
+                        },
+                    ],
+                );
+                let _ = SelectObject(dc, old);
+                let _ = DeleteObject(pen.into());
+                label_rect.right -= px(25);
+            }
+            label_rect.left += px(9);
+        }
+        let alignment = if labeled && !check {
+            DT_CENTER
+        } else {
+            DT_LEFT
+        };
+        draw_control_text(dc, label, label_rect, colors.text, style | alignment);
+    }
+}
+
+fn round_surface(dc: HDC, bounds: RECT, radius: i32, fill: COLORREF, outline: COLORREF) {
+    // SAFETY: The DC is active; the temporary pen is restored before deletion.
+    unsafe {
+        let fill = brush(dc, fill);
+        let pen = CreatePen(PS_SOLID, 1, outline);
+        let old_pen = SelectObject(dc, pen.into());
+        let old_brush = SelectObject(dc, fill.into());
+        let _ = RoundRect(
+            dc,
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            radius,
+            radius,
+        );
+        let _ = SelectObject(dc, old_brush);
+        let _ = SelectObject(dc, old_pen);
+        let _ = DeleteObject(pen.into());
+    }
+}
+
+fn option_label(hwnd: HWND, index: usize) -> Option<Vec<u16>> {
+    // SAFETY: Read only from an owned native combo box; CB_GETLBTEXTLEN includes sufficient capacity.
+    unsafe {
+        let index = WPARAM(index);
+        let length = SendMessageW(hwnd, CB_GETLBTEXTLEN, Some(index), None).0;
+        if !(0..512).contains(&length) {
+            return None;
+        }
+        let mut label = vec![0_u16; length as usize + 1];
+        let copied = SendMessageW(
+            hwnd,
+            CB_GETLBTEXT,
+            Some(index),
+            Some(LPARAM(label.as_mut_ptr() as isize)),
+        )
+        .0;
+        if copied < 0 {
+            return None;
+        }
+        label.truncate(copied as usize);
+        Some(label)
+    }
+}
+
+fn draw_control_text(
+    dc: HDC,
+    mut label: Vec<u16>,
+    mut bounds: RECT,
+    color: COLORREF,
+    style: DRAW_TEXT_FORMAT,
+) {
+    // SAFETY: The label buffer and DC live throughout DrawTextW.
+    unsafe {
+        let old_font = SelectObject(dc, FONT.with(Cell::get).into());
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, color);
+        DrawTextW(dc, &mut label, &mut bounds, style);
+        let _ = SelectObject(dc, old_font);
+    }
+}
+
 fn draw_option(item: &DRAWITEMSTRUCT) {
     let colors = palette();
     let dc = item.hDC;
     let mut bounds = item.rcItem;
-    // SAFETY: The control owns the DC and copies its selected item label synchronously.
+    let mut background = colors.control;
+    let mut color = colors.text;
+    // SAFETY: The owning combo box provides a live painting DC and item identifier.
     unsafe {
-        let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
-        let background = if selected {
-            COLORREF(GetSysColor(COLOR_HIGHLIGHT))
-        } else {
-            colors.control
-        };
-        let text = if selected {
-            COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
-        } else {
-            colors.text
-        };
+        if item.itemState.0 & ODS_SELECTED.0 != 0 {
+            background = COLORREF(GetSysColor(COLOR_HIGHLIGHT));
+            color = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
+        }
         FillRect(dc, &bounds, brush(dc, background));
-        if item.itemID != u32::MAX {
-            let index = WPARAM(item.itemID as usize);
-            let length = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, Some(index), None).0;
-            if (0..512).contains(&length) {
-                let mut label = vec![0_u16; length as usize + 1];
-                if SendMessageW(
-                    item.hwndItem,
-                    CB_GETLBTEXT,
-                    Some(index),
-                    Some(LPARAM(label.as_mut_ptr() as isize)),
-                )
-                .0 >= 0
-                {
-                    let old_font = SelectObject(dc, FONT.with(Cell::get).into());
-                    let _ = SetBkMode(dc, TRANSPARENT);
-                    let _ = SetTextColor(dc, text);
-                    bounds.left += 6;
-                    bounds.right -= 4;
-                    DrawTextW(
-                        dc,
-                        &mut label[..length as usize],
-                        &mut bounds,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
-                    let _ = SelectObject(dc, old_font);
-                }
-            }
+        if let Some(label) = option_label(item.hwndItem, item.itemID as usize) {
+            bounds.left += 8;
+            bounds.right -= 4;
+            draw_control_text(
+                dc,
+                label,
+                bounds,
+                color,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
         }
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
             let _ = DrawFocusRect(dc, &item.rcItem);

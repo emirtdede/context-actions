@@ -157,15 +157,6 @@ fn main() -> windows::core::Result<()> {
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             u32::from(VK_SPACE.0),
         );
-        let foreground_hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(on_foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(instance), 0)?;
         let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         menu::notify_icon(popup, true);
@@ -180,9 +171,6 @@ fn main() -> windows::core::Result<()> {
         let _ = UnregisterHotKey(Some(popup), HOTKEY_EXIT);
         let _ = UnregisterHotKey(Some(popup), HOTKEY_SHOW);
         let _ = UnhookWindowsHookEx(mouse_hook);
-        if !foreground_hook.is_invalid() {
-            let _ = UnhookWinEvent(foreground_hook);
-        }
         let _ = UnhookWinEvent(hook);
     }
     Ok(())
@@ -225,18 +213,6 @@ impl Click {
     }
 }
 
-extern "system" fn on_foreground(
-    _: HWINEVENTHOOK,
-    _: u32,
-    hwnd: HWND,
-    _: i32,
-    _: i32,
-    _: u32,
-    _: u32,
-) {
-    menu::dismiss_menu_on_activation(hwnd);
-}
-
 extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     // SAFETY: Windows supplies MSLLHOOKSTRUCT for HC_ACTION. The hook only
     // observes real left-button releases and always forwards the message.
@@ -251,7 +227,6 @@ extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT
             .contains(&(message.0 as u32))
         {
             let point = (*(data.0 as *const MSLLHOOKSTRUCT)).pt;
-            menu::dismiss_menu_on_click(point);
             toolbar::dismiss_panel_outside(point);
         }
         if code == HC_ACTION as i32

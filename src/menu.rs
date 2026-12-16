@@ -7,7 +7,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Globalization::GetUserDefaultUILanguage,
-        System::{Registry::*, Threading::GetCurrentThreadId},
+        System::Registry::*,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -17,9 +17,6 @@ pub(super) const TRAY_EVENT: u32 = WM_APP + 4;
 pub(super) const TOOL_MENU: u32 = WM_APP + 5;
 pub(super) const REPLACE_FEEDBACK: u32 = WM_APP + 6;
 
-thread_local! {
-    static MENU_SOURCE: Cell<Option<HWND>> = const { Cell::new(None) };
-}
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(true);
 const DEFAULTS: u32 = 0xFF;
 static PREFERENCES: AtomicU32 = AtomicU32::new(DEFAULTS);
@@ -92,80 +89,6 @@ pub(super) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
 }
 
-struct Menu(HMENU);
-
-impl Menu {
-    fn new() -> Option<Self> {
-        // SAFETY: This creates an owned Win32 menu, released by Drop.
-        unsafe { CreatePopupMenu().ok().map(Self) }
-    }
-
-    fn item(&self, id: usize, localized: (&str, &str), flags: MENU_ITEM_FLAGS) {
-        let label = wide(if tr() { localized.0 } else { localized.1 });
-        // SAFETY: Win32 copies the string synchronously.
-        let _ = unsafe { AppendMenuW(self.0, MF_STRING | flags, id, PCWSTR(label.as_ptr())) };
-    }
-
-    fn choose(&self, hwnd: HWND) -> usize {
-        // SAFETY: The current foreground window is used only as a dismissal reference.
-        let source = unsafe { GetForegroundWindow() };
-        MENU_SOURCE.with(|active| active.set(Some(source)));
-        let result = self.track(hwnd);
-        MENU_SOURCE.with(|active| active.set(None));
-        result
-    }
-
-    fn track(&self, hwnd: HWND) -> usize {
-        // SAFETY: hwnd owns the menu invocation; the menu and point remain live through the modal call.
-        unsafe {
-            let mut place = POINT::default();
-            if GetCursorPos(&mut place).is_err() {
-                return 0;
-            }
-            TrackPopupMenu(
-                self.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                place.x,
-                place.y,
-                Some(0),
-                hwnd,
-                None,
-            )
-            .0 as usize
-        }
-    }
-}
-
-pub(super) fn dismiss_menu_on_click(point: POINT) {
-    if !MENU_SOURCE.with(|active| active.get().is_some()) {
-        return;
-    }
-    // SAFETY: Only a menu on this UI thread counts as an inside click. Never suppress mouse input.
-    unsafe {
-        let hit = WindowFromPoint(point);
-        let mut class = [0_u16; 16];
-        let len = GetClassNameW(hit, &mut class);
-        let inside = len == 6
-            && class[..6] == [35, 51, 50, 55, 54, 56]
-            && GetWindowThreadProcessId(hit, None) == GetCurrentThreadId();
-        if !inside {
-            let _ = EndMenu();
-        }
-    }
-}
-
-pub(super) fn dismiss_menu_on_activation(foreground: HWND) {
-    // A native menu window can receive focus without switching to another app.
-    if MENU_SOURCE.with(|active| active.get().is_some_and(|source| source != foreground))
-        && unsafe { GetWindowThreadProcessId(foreground, None) != GetCurrentThreadId() }
-    {
-        // SAFETY: The WinEvent callback runs on the thread that owns the menu.
-        unsafe {
-            let _ = EndMenu();
-        }
-    }
-}
-
 pub(super) fn replacement_feedback(hwnd: HWND, copied: bool) {
     let message = match (tr(), copied) {
         (true, true) => w!("Dönüştürülen metin panoya kopyalandı. Ctrl+V ile yapıştırabilirsin."),
@@ -182,13 +105,6 @@ pub(super) fn replacement_feedback(hwnd: HWND, copied: bool) {
             MB_OK | MB_ICONINFORMATION,
         )
     };
-}
-
-impl Drop for Menu {
-    fn drop(&mut self) {
-        // SAFETY: This object owns the native menu.
-        let _ = unsafe { DestroyMenu(self.0) };
-    }
 }
 
 thread_local! {
@@ -383,21 +299,13 @@ pub(super) fn toggle_startup(hwnd: HWND, enabled: bool) {
 }
 
 pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, selected: Option<usize>) {
-    let Some(menu) = Menu::new() else { return };
     let Ok(text) = String::from_utf16(&selection.text) else {
         return;
     };
     match kind {
         1 => {
             let engine = Preference::Search.get();
-            let id = if engine == 3 {
-                for (id, title) in [(1, "Google"), (2, "Bing"), (3, "DuckDuckGo")] {
-                    menu.item(id, (title, title), MF_ENABLED);
-                }
-                menu.choose(hwnd)
-            } else {
-                engine + 1
-            };
+            let id = selected.unwrap_or(if engine == 3 { 0 } else { engine + 1 });
             if let Some(url) = text::browser_url(id, &text) {
                 open_browser(hwnd, &url);
             }
@@ -466,6 +374,12 @@ pub(super) fn toolbar_menu(hwnd: HWND, kind: usize, selection: Selection, select
 }
 
 pub(super) fn panel_items(kind: usize, selection: &Selection) -> Vec<(usize, String)> {
+    if kind == 1 && Preference::Search.get() == 3 {
+        return [(1, "Google"), (2, "Bing"), (3, "DuckDuckGo")]
+            .into_iter()
+            .map(|(id, label)| (id, label.into()))
+            .collect();
+    }
     if kind == 3 && Preference::Transform.get() == 0 {
         let turkish = tr();
         return text::TRANSFORMS
