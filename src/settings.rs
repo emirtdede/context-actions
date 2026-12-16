@@ -25,7 +25,8 @@ use windows::{
             },
             HiDpi::*,
             Input::KeyboardAndMouse::{
-                GetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+                GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
+                VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
             },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
@@ -536,7 +537,13 @@ fn populate(hwnd: HWND) -> Result<()> {
             SS_RIGHT_STYLE,
             (378, 446, 122, 24),
         )?;
-        control(w!("STATIC"), "", 301, SS_NOTIFY_STYLE, (508, 446, 140, 24))?;
+        control(
+            w!("STATIC"),
+            "",
+            301,
+            SS_NOTIFY_STYLE | WS_TABSTOP,
+            (508, 446, 140, 24),
+        )?;
         control(w!("STATIC"), "", 300, PREVIEW_STYLE, (32, 474, 616, 188))?;
         let enabled = control(
             w!("BUTTON"),
@@ -1308,11 +1315,11 @@ impl Renderer {
         dest: RECT,
         scale: f32,
         draw: impl FnOnce(&Self, f32, f32),
-    ) -> bool {
+    ) -> PaintStatus {
         let width = dest.right - dest.left;
         let height = dest.bottom - dest.top;
         if !self.ensure_buffer(width, height) {
-            return false;
+            return PaintStatus::Failed;
         }
         self.ensure_scale(scale);
         let local = RECT {
@@ -1324,7 +1331,7 @@ impl Renderer {
         // SAFETY: mem_dc holds a valid 32-bit DIBSection of at least width x height pixels.
         unsafe {
             if self.target.BindDC(self.mem_dc, &local).is_err() {
-                return false;
+                return PaintStatus::Failed;
             }
             self.target.BeginDraw();
             self.target.SetTransform(&Matrix3x2::identity());
@@ -1339,10 +1346,11 @@ impl Renderer {
                 {
                     self.target = target;
                     self.brush = brush;
+                    return PaintStatus::Recreated;
                 }
-                return false;
+                return PaintStatus::Failed;
             }
-            BitBlt(
+            if BitBlt(
                 dc,
                 dest.left,
                 dest.top,
@@ -1354,6 +1362,11 @@ impl Renderer {
                 SRCCOPY,
             )
             .is_ok()
+            {
+                PaintStatus::Drawn
+            } else {
+                PaintStatus::Failed
+            }
         }
     }
 
@@ -1634,6 +1647,13 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintStatus {
+    Drawn,
+    Recreated,
+    Failed,
+}
+
 #[derive(Clone, Copy)]
 struct WedgeSpec {
     center: Vector2,
@@ -1660,8 +1680,14 @@ fn on_circle(center: Vector2, radius: f32, angle: f64) -> Vector2 {
     }
 }
 
-fn with_renderer(dc: HDC, dest: RECT, scale: f32, draw: impl FnOnce(&Renderer, f32, f32)) -> bool {
-    RENDERER.with(|slot| {
+fn with_renderer(
+    hwnd: HWND,
+    dc: HDC,
+    dest: RECT,
+    scale: f32,
+    draw: impl FnOnce(&Renderer, f32, f32),
+) -> bool {
+    let status = RENDERER.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             *slot = Renderer::new(scale).ok();
@@ -1669,9 +1695,14 @@ fn with_renderer(dc: HDC, dest: RECT, scale: f32, draw: impl FnOnce(&Renderer, f
         if let Some(renderer) = slot.as_mut() {
             renderer.render_to_dc(dc, dest, scale, draw)
         } else {
-            false
+            PaintStatus::Failed
         }
-    })
+    });
+    if status == PaintStatus::Recreated && !hwnd.is_invalid() {
+        // SAFETY: Schedule a clean repaint on our owned window after D2DERR_RECREATE_TARGET.
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+    status == PaintStatus::Drawn
 }
 
 fn paint_sections(hwnd: HWND, dc: HDC, bounds: RECT) {
@@ -1683,7 +1714,7 @@ fn paint_sections(hwnd: HWND, dc: HDC, bounds: RECT) {
     } else {
         1.0
     };
-    let painted = with_renderer(dc, bounds, scale, |renderer, _, _| {
+    let painted = with_renderer(hwnd, dc, bounds, scale, |renderer, _, _| {
         renderer.clear(colors.background);
         let radius = 12.0 * scale;
         for (left, top, right, bottom) in SECTIONS {
@@ -1780,7 +1811,7 @@ fn draw_preview(item: &DRAWITEMSTRUCT) {
     let mode = Preference::Content.get();
     let radial = Preference::Layout.get() == 1;
     let size_preset = Preference::Size.get();
-    with_renderer(dc, area, scale, |renderer, width, height| {
+    with_renderer(item.hwndItem, dc, area, scale, |renderer, width, height| {
         renderer.clear(colors.section);
         let stage = d2d_rect(0.0, 0.0, width, height);
         renderer.fill_gradient_round_rect(
@@ -2179,7 +2210,33 @@ unsafe extern "system" fn themed_control(
                     }
                     return LRESULT(0);
                 }
+                WM_GETDLGCODE => return LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize),
+                WM_SETFOCUS | WM_KILLFOCUS => {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN => {
+                    let count = PREVIEW_BACKDROPS.len();
+                    let cur = PREVIEW_BG.with(Cell::get);
+                    let next = match VIRTUAL_KEY(wp.0 as u16) {
+                        VK_LEFT | VK_UP => Some((cur + count - 1) % count),
+                        VK_RIGHT | VK_DOWN | VK_SPACE | VK_RETURN => Some((cur + 1) % count),
+                        VK_HOME => Some(0),
+                        VK_END => Some(count - 1),
+                        _ => None,
+                    };
+                    if let Some(chosen) = next {
+                        PREVIEW_BG.with(|slot| slot.set(chosen));
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        if let Ok(parent) = GetParent(hwnd) {
+                            invalidate_preview(parent);
+                        }
+                        return LRESULT(0);
+                    }
+                    return DefSubclassProc(hwnd, message, wp, lp);
+                }
                 WM_LBUTTONDOWN => {
+                    let _ = SetFocus(Some(hwnd));
                     let mut bounds = RECT::default();
                     if GetClientRect(hwnd, &mut bounds).is_ok() {
                         let px = i32::from((lp.0 & 0xffff) as i16) as f32;
@@ -2296,8 +2353,18 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
         if id == ControlFace::Swatches as usize {
             let active = PREVIEW_BG.with(Cell::get);
             let hovered = SWATCH_HOVER.with(Cell::get);
-            with_renderer(dc, bounds, scale, |renderer, width, height| {
+            let focused = GetFocus() == hwnd;
+            with_renderer(hwnd, dc, bounds, scale, |renderer, width, height| {
                 renderer.clear(colors.section);
+                if focused {
+                    renderer.fill_round_rect(
+                        d2d_rect(0.5, 0.5, width - 0.5, height - 0.5),
+                        6.0 * scale,
+                        rgba(0, 0, 0, 0.0),
+                        colors.accent,
+                        if colors.high_contrast { 2.0 } else { 1.4 },
+                    );
+                }
                 for (index, swatch) in PREVIEW_BACKDROPS.iter().enumerate() {
                     let rc = swatch_rect(index, width, height, scale);
                     let radius = (rc.right - rc.left) * 0.5;
@@ -2307,7 +2374,9 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                         let pad = 2.0 * scale;
                         let ring =
                             d2d_rect(rc.left - pad, rc.top - pad, rc.right + pad, rc.bottom + pad);
-                        let ring_color = if is_active {
+                        let ring_color = if is_active && focused {
+                            colors.accent
+                        } else if is_active {
                             colors.text
                         } else {
                             rgba(180, 180, 198, 0.72)
@@ -2342,7 +2411,7 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
             let mut text = [0_u16; 160];
             let len = GetWindowTextW(hwnd, &mut text).max(0) as usize;
             let label = &text[..len];
-            with_renderer(dc, bounds, scale, |renderer, width, height| {
+            with_renderer(hwnd, dc, bounds, scale, |renderer, width, height| {
                 renderer.clear(colors.section);
                 let (format, color) = match ctrl_id {
                     400 => (&renderer.formats.title, colors.text),
@@ -2378,7 +2447,7 @@ fn paint_control(hwnd: HWND, dc: HDC, id: usize) {
                 Vec::new()
             }
         };
-        with_renderer(dc, bounds, scale, |renderer, width, height| {
+        with_renderer(hwnd, dc, bounds, scale, |renderer, width, height| {
             renderer.clear(colors.section);
             let focus_width = if colors.high_contrast { 2.0 } else { 1.5 };
             if is_check {
@@ -2576,26 +2645,32 @@ fn draw_option(item: &DRAWITEMSTRUCT) {
     let label = (item.itemID != u32::MAX)
         .then(|| option_label(item.hwndItem, item.itemID as usize))
         .flatten();
-    with_renderer(item.hDC, item.rcItem, scale, |renderer, width, height| {
-        renderer.clear(background);
-        if focused && !selected {
-            renderer.fill_round_rect(
-                d2d_rect(0.0, 0.0, width, height),
-                0.0,
-                background,
-                colors.accent,
-                1.0,
-            );
-        }
-        if let Some(ref text) = label {
-            renderer.draw_text(
-                text,
-                &renderer.formats.body,
-                d2d_rect(10.0 * scale, 0.0, width - 6.0 * scale, height),
-                color,
-            );
-        }
-    });
+    with_renderer(
+        item.hwndItem,
+        item.hDC,
+        item.rcItem,
+        scale,
+        |renderer, width, height| {
+            renderer.clear(background);
+            if focused && !selected {
+                renderer.fill_round_rect(
+                    d2d_rect(0.0, 0.0, width, height),
+                    0.0,
+                    background,
+                    colors.accent,
+                    1.0,
+                );
+            }
+            if let Some(ref text) = label {
+                renderer.draw_text(
+                    text,
+                    &renderer.formats.body,
+                    d2d_rect(10.0 * scale, 0.0, width - 6.0 * scale, height),
+                    color,
+                );
+            }
+        },
+    );
 }
 
 extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2647,7 +2722,9 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             set_check(HWND(lp.0 as _), menu::has_startup_entry());
                         }
                         3 => {
-                            OWNER.with(|owner| menu::restore_defaults(owner.get()));
+                            OWNER.with(|owner| {
+                                menu::restore_defaults(owner.get(), hwnd, STARTUP_SYNC);
+                            });
                             let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
                         }
                         4 => {

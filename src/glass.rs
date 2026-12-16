@@ -100,132 +100,226 @@ impl Glass {
                 )?
                 .into();
             let d2d = factory.CreateDevice(&device.cast::<IDXGIDevice>()?)?;
-            let compositor = Compositor::new()?;
-            let graphics = compositor
-                .cast::<ICompositorInterop>()?
-                .CreateGraphicsDevice(&d2d)?;
-            let surface = graphics.CreateDrawingSurface(
-                Size {
-                    Width: 1.0,
-                    Height: 1.0,
-                },
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                DirectXAlphaMode::Premultiplied,
-            )?;
-            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = write.CreateTextFormat(
-                w!("Segoe UI Variable"),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0,
-                w!(""),
-            )?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let hub_format = write.CreateTextFormat(
-                w!("Segoe UI Variable"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                11.5,
-                w!(""),
-            )?;
-            hub_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            hub_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            hub_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let hub_ellipsis = write.CreateEllipsisTrimmingSign(&hub_format)?;
-            hub_format.SetTrimming(
-                &DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                },
-                &hub_ellipsis,
-            )?;
-            let menu_format = write.CreateTextFormat(
-                w!("Segoe UI Variable"),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                13.0,
-                w!(""),
-            )?;
-            menu_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            menu_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let pager_format = write.CreateTextFormat(
-                w!("Segoe UI Variable"),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0,
-                w!(""),
-            )?;
-            pager_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            pager_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            pager_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let subwheel_format = create_subwheel_format(&write)?;
-            let subhub_sub_format = create_subhub_sub_format(&write)?;
-            let on = 1_i32;
-            // DWMWA_USE_HOSTBACKDROPBRUSH is Windows 11 (22000+) only. Treat failure as
-            // non-fatal so Windows 10 (19041+) still renders crisp DirectComposition surfaces.
-            let dwm_backdrop_ok = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&on as *const i32).cast(),
-                4,
-            )
-            .is_ok();
-            let target = compositor
-                .cast::<ICompositorDesktopInterop>()?
-                .CreateDesktopWindowTarget(hwnd, true)?;
-            let root = compositor.CreateContainerVisual()?;
-            let fill = Vector2 { X: 1.0, Y: 1.0 };
-            root.SetRelativeSizeAdjustment(fill)?;
-
-            let backdrop_layer = compositor.CreateContainerVisual()?;
-            backdrop_layer.SetRelativeSizeAdjustment(fill)?;
-            let geometry = compositor.CreateRoundedRectangleGeometry()?;
-            backdrop_layer.SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
-
-            let tint_brush = compositor.CreateColorBrushWithColor(Color {
-                A: 48,
-                R: 22,
-                G: 28,
-                B: 40,
-            })?;
-            let host_brush = dwm_backdrop_ok
-                .then(|| compositor.CreateHostBackdropBrush().ok())
-                .flatten();
-            let supports_host_backdrop = host_brush.is_some();
-            if let Some(brush) = host_brush {
-                let backdrop = compositor.CreateSpriteVisual()?;
-                backdrop.SetRelativeSizeAdjustment(fill)?;
-                backdrop.SetBrush(&brush)?;
-                let tint = compositor.CreateSpriteVisual()?;
-                tint.SetRelativeSizeAdjustment(fill)?;
-                tint.SetBrush(&tint_brush)?;
-                let bg_children = backdrop_layer.Children()?;
-                bg_children.InsertAtTop(&backdrop)?;
-                bg_children.InsertAtTop(&tint)?;
-            } else {
-                let _ = backdrop_layer.SetIsVisible(false);
+            struct CompVisuals {
+                root: ContainerVisual,
+                backdrop_layer: ContainerVisual,
+                tint_brush: CompositionColorBrush,
+                geometry: CompositionRoundedRectangleGeometry,
+                foreground: SpriteVisual,
+                supports_host_backdrop: bool,
             }
+            struct CompBundle {
+                target: DesktopWindowTarget,
+                visuals: CompVisuals,
+                surface: CompositionDrawingSurface,
+                graphics: CompositionGraphicsDevice,
+            }
+            struct TextFormats {
+                format: IDWriteTextFormat,
+                hub_format: IDWriteTextFormat,
+                subwheel_format: IDWriteTextFormat,
+                subhub_sub_format: IDWriteTextFormat,
+                menu_format: IDWriteTextFormat,
+                pager_format: IDWriteTextFormat,
+            }
+            let compositor = Compositor::new()?;
+            let init = (|| -> Result<CompBundle> {
+                let graphics = compositor
+                    .cast::<ICompositorInterop>()?
+                    .CreateGraphicsDevice(&d2d)?;
+                let surface = graphics.CreateDrawingSurface(
+                    Size {
+                        Width: 1.0,
+                        Height: 1.0,
+                    },
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    DirectXAlphaMode::Premultiplied,
+                )?;
+                let on = 1_i32;
+                // DWMWA_USE_HOSTBACKDROPBRUSH is Windows 11 (22000+) only. Treat failure as
+                // non-fatal so Windows 10 (19041+) still renders crisp DirectComposition surfaces.
+                let dwm_backdrop_ok = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    (&on as *const i32).cast(),
+                    4,
+                )
+                .is_ok();
+                let target = compositor
+                    .cast::<ICompositorDesktopInterop>()?
+                    .CreateDesktopWindowTarget(hwnd, true)?;
+                let build_visuals = (|| -> Result<CompVisuals> {
+                    let root = compositor.CreateContainerVisual()?;
+                    let fill = Vector2 { X: 1.0, Y: 1.0 };
+                    root.SetRelativeSizeAdjustment(fill)?;
 
-            let foreground = compositor.CreateSpriteVisual()?;
-            let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
-            brush.SetStretch(CompositionStretch::None)?;
-            brush.SetHorizontalAlignmentRatio(0.0)?;
-            brush.SetVerticalAlignmentRatio(0.0)?;
-            foreground.SetBrush(&brush)?;
-            let children = root.Children()?;
-            children.InsertAtTop(&backdrop_layer)?;
-            children.InsertAtTop(&foreground)?;
-            target.SetRoot(&root)?;
+                    let backdrop_layer = compositor.CreateContainerVisual()?;
+                    backdrop_layer.SetRelativeSizeAdjustment(fill)?;
+                    let geometry = compositor.CreateRoundedRectangleGeometry()?;
+                    backdrop_layer
+                        .SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
+
+                    let tint_brush = compositor.CreateColorBrushWithColor(Color {
+                        A: 48,
+                        R: 22,
+                        G: 28,
+                        B: 40,
+                    })?;
+                    let host_brush = dwm_backdrop_ok
+                        .then(|| compositor.CreateHostBackdropBrush().ok())
+                        .flatten();
+                    let supports_host_backdrop = host_brush.is_some();
+                    if let Some(brush) = host_brush {
+                        let backdrop = compositor.CreateSpriteVisual()?;
+                        backdrop.SetRelativeSizeAdjustment(fill)?;
+                        backdrop.SetBrush(&brush)?;
+                        let tint = compositor.CreateSpriteVisual()?;
+                        tint.SetRelativeSizeAdjustment(fill)?;
+                        tint.SetBrush(&tint_brush)?;
+                        let bg_children = backdrop_layer.Children()?;
+                        bg_children.InsertAtTop(&backdrop)?;
+                        bg_children.InsertAtTop(&tint)?;
+                    } else {
+                        let _ = backdrop_layer.SetIsVisible(false);
+                    }
+
+                    let foreground = compositor.CreateSpriteVisual()?;
+                    let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
+                    brush.SetStretch(CompositionStretch::None)?;
+                    brush.SetHorizontalAlignmentRatio(0.0)?;
+                    brush.SetVerticalAlignmentRatio(0.0)?;
+                    foreground.SetBrush(&brush)?;
+                    let children = root.Children()?;
+                    children.InsertAtTop(&backdrop_layer)?;
+                    children.InsertAtTop(&foreground)?;
+                    target.SetRoot(&root)?;
+                    Ok(CompVisuals {
+                        root,
+                        backdrop_layer,
+                        tint_brush,
+                        geometry,
+                        foreground,
+                        supports_host_backdrop,
+                    })
+                })();
+                match build_visuals {
+                    Ok(visuals) => Ok(CompBundle {
+                        target,
+                        visuals,
+                        surface,
+                        graphics,
+                    }),
+                    Err(err) => {
+                        let _ = target.SetRoot(None::<&Visual>);
+                        let _ = target.Close();
+                        Err(err)
+                    }
+                }
+            })();
+            let CompBundle {
+                target,
+                visuals:
+                    CompVisuals {
+                        root,
+                        backdrop_layer,
+                        tint_brush,
+                        geometry,
+                        foreground,
+                        supports_host_backdrop,
+                    },
+                surface,
+                graphics,
+            } = match init {
+                Ok(bundle) => bundle,
+                Err(err) => {
+                    let _ = compositor.Close();
+                    return Err(err);
+                }
+            };
+            let write_init = (|| -> Result<TextFormats> {
+                let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+                let format = write.CreateTextFormat(
+                    w!("Segoe UI Variable"),
+                    None,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.0,
+                    w!(""),
+                )?;
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let hub_format = write.CreateTextFormat(
+                    w!("Segoe UI Variable"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    11.5,
+                    w!(""),
+                )?;
+                hub_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                hub_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                hub_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let hub_ellipsis = write.CreateEllipsisTrimmingSign(&hub_format)?;
+                hub_format.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    },
+                    &hub_ellipsis,
+                )?;
+                let menu_format = write.CreateTextFormat(
+                    w!("Segoe UI Variable"),
+                    None,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.0,
+                    w!(""),
+                )?;
+                menu_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                menu_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let pager_format = write.CreateTextFormat(
+                    w!("Segoe UI Variable"),
+                    None,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    12.0,
+                    w!(""),
+                )?;
+                pager_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                pager_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                pager_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let subwheel_format = create_subwheel_format(&write)?;
+                let subhub_sub_format = create_subhub_sub_format(&write)?;
+                Ok(TextFormats {
+                    format,
+                    hub_format,
+                    subwheel_format,
+                    subhub_sub_format,
+                    menu_format,
+                    pager_format,
+                })
+            })();
+            let TextFormats {
+                format,
+                hub_format,
+                subwheel_format,
+                subhub_sub_format,
+                menu_format,
+                pager_format,
+            } = match write_init {
+                Ok(formats) => formats,
+                Err(err) => {
+                    let _ = target.SetRoot(None::<&Visual>);
+                    let _ = target.Close();
+                    let _ = compositor.Close();
+                    return Err(err);
+                }
+            };
             Ok(Self {
                 hwnd,
                 target,
@@ -265,6 +359,8 @@ impl Glass {
 
     pub(super) fn detach(self) {
         let _ = self.target.SetRoot(None::<&Visual>);
+        let _ = self.target.Close();
+        let _ = self.compositor.Close();
     }
 
     pub(super) fn draw(
@@ -716,10 +812,16 @@ impl Glass {
                 let (left, top) = (left as f32, top as f32);
                 let enabled = toolbar.enabled.contains(&action);
                 let confirmed = action == Action::Copy && toolbar.copied_until.is_some();
-                let item_highlight = !confirmed
-                    && enabled
+                let active_highlight = enabled
                     && (toolbar.hover == Some(action)
                         || (toolbar.panel_action() == Some(action) && toolbar.hover.is_none()));
+                let item_highlight = !confirmed && active_highlight;
+                let hc_on_highlight = high_contrast
+                    && if wheel_mode {
+                        active_highlight
+                    } else {
+                        item_highlight
+                    };
                 if !wheel_mode && item_highlight {
                     brush.SetColor(&hover_fill);
                     dc.FillRoundedRectangle(
@@ -731,7 +833,7 @@ impl Glass {
                         &brush,
                     );
                 }
-                brush.SetColor(&if high_contrast && item_highlight {
+                brush.SetColor(&if hc_on_highlight {
                     hc_highlight_text
                 } else if confirmed {
                     confirmed_ink
@@ -1505,7 +1607,16 @@ impl DcPainter {
                 let (left, top) = (left as f32, top as f32);
                 let enabled = toolbar.enabled.contains(&action);
                 let confirmed = action == Action::Copy && toolbar.copied_until.is_some();
+                let wheel_highlighted = (toolbar.hover == Some(action)
+                    || (opened_action == Some(action) && toolbar.hover.is_none()))
+                    && enabled;
                 let hovered = toolbar.hover == Some(action) && !confirmed && enabled;
+                let hc_on_highlight = toolbar.high_contrast
+                    && if wheel_mode {
+                        wheel_highlighted
+                    } else {
+                        hovered
+                    };
                 if !wheel_mode && hovered {
                     let pill = if toolbar.high_contrast {
                         colorref_to_d2d(COLORREF(GetSysColor(COLOR_HIGHLIGHT)), 1.0)
@@ -1530,7 +1641,7 @@ impl DcPainter {
                         &self.brush,
                     );
                 }
-                let ink = if toolbar.high_contrast && hovered {
+                let ink = if hc_on_highlight {
                     colorref_to_d2d(COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT)), 1.0)
                 } else if confirmed {
                     confirmed_ink
@@ -2273,7 +2384,11 @@ unsafe fn draw_subwheel(
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-            brush.SetColor(&ink_info);
+            brush.SetColor(&if high_contrast && back_hovered {
+                back_color
+            } else {
+                ink_info
+            });
             let page_wide: Vec<u16> = page_text.encode_utf16().collect();
             target.DrawText(
                 &page_wide,

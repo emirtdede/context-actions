@@ -668,6 +668,12 @@ impl Surface {
             self.deadline = Some(Instant::now() + VISIBLE);
             self.selection = Some(selection);
             self.theme_changed(hwnd);
+            if self.glass.get_mut().is_none() {
+                // WS_EX_NOREDIRECTIONBITMAP discards GDI output; never show an invisible
+                // HWND_TOPMOST popup that would silently intercept pointer clicks.
+                self.hide(hwnd);
+                return;
+            }
             self.update_window_frame(hwnd, width, height);
             let opening = !IsWindowVisible(hwnd).as_bool();
             let _ = SetWindowPos(
@@ -682,6 +688,9 @@ impl Surface {
             // Draw into the resized DirectComposition surface before making the popup visible so
             // transitioning from a smaller to a larger wheel never flashes a stale frame.
             self.redraw(hwnd);
+            if self.glass.get_mut().is_none() {
+                return;
+            }
             if opening {
                 let mut animation_enabled = windows::core::BOOL(0);
                 if let Some(glass) = self.glass.get_mut().as_ref()
@@ -996,7 +1005,9 @@ impl Surface {
         }
     }
 
-    fn redraw(&self, hwnd: HWND) {
+    fn redraw(&mut self, hwnd: HWND) {
+        let mut draw_ok = false;
+        let mut failed_comp = false;
         // SAFETY: The toolbar owns hwnd. Its Composition resources are bound to this thread.
         unsafe {
             let mut glass = self.glass.borrow_mut();
@@ -1008,28 +1019,41 @@ impl Surface {
                     .draw(self, bounds.right, bounds.bottom, menu::tr())
                     .is_ok()
                 {
-                    return;
-                }
-                if let Some(broken) = glass.take() {
-                    broken.detach();
-                }
-                // Attempt one immediate DirectComposition rebuild (including WARP fallback)
-                // so GPU TDR / display resets recover visibly on WS_EX_NOREDIRECTIONBITMAP.
-                if let Ok(mut rebuilt) = glass::Glass::new(hwnd) {
-                    if rebuilt
-                        .draw(self, bounds.right, bounds.bottom, menu::tr())
-                        .is_ok()
-                    {
-                        *glass = Some(rebuilt);
-                        self.glass_retry_after.set(None);
-                        return;
+                    draw_ok = true;
+                } else {
+                    if let Some(broken) = glass.take() {
+                        broken.detach();
                     }
-                    rebuilt.detach();
+                    // Attempt one immediate DirectComposition rebuild (including WARP fallback)
+                    // so GPU TDR / display resets recover visibly on WS_EX_NOREDIRECTIONBITMAP.
+                    if let Ok(mut rebuilt) = glass::Glass::new(hwnd) {
+                        if rebuilt
+                            .draw(self, bounds.right, bounds.bottom, menu::tr())
+                            .is_ok()
+                        {
+                            *glass = Some(rebuilt);
+                            self.glass_retry_after.set(None);
+                            draw_ok = true;
+                        } else {
+                            rebuilt.detach();
+                            failed_comp = true;
+                        }
+                    } else {
+                        failed_comp = true;
+                    }
                 }
-                self.glass_retry_after
-                    .set(Some(Instant::now() + Duration::from_secs(2)));
+            } else if glass.is_none() {
+                failed_comp = true;
             }
-            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        if draw_ok {
+            return;
+        }
+        if failed_comp {
+            self.glass_retry_after
+                .set(Some(Instant::now() + Duration::from_secs(2)));
+            // Never keep an invisible WS_EX_NOREDIRECTIONBITMAP popup shown when Composition failed.
+            self.hide(hwnd);
         }
     }
 

@@ -11,4 +11,4 @@ you choose a provider. The selected text is part of that request. The chosen
 website and browser apply their own privacy and history settings.
 
 Toolbar preferences and optional startup settings are stored per Windows user. The startup
-value is created only if you choose Start with Windows in the notification area.
+value is created only if you choose Start with Windows in Settings or Setup.

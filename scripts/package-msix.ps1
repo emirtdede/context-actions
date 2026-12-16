@@ -13,6 +13,13 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $binInput = if ([IO.Path]::IsPathRooted($Binary)) { $Binary } else { Join-Path $repoRoot $Binary }
 $binPath = (Resolve-Path -LiteralPath $binInput).Path
+$binaryBytes = [IO.File]::ReadAllBytes($binPath)
+$peOffset = [BitConverter]::ToInt32($binaryBytes, 0x3c)
+$machine = [BitConverter]::ToUInt16($binaryBytes, $peOffset + 4)
+$expected = if ($Architecture -eq "arm64") { 0xAA64 } else { 0x8664 }
+if ([BitConverter]::ToUInt32($binaryBytes, $peOffset) -ne 0x4550 -or $machine -ne $expected) {
+    throw "The binary is not a PE executable for $Architecture."
+}
 $msixSrc = Join-Path $repoRoot "packaging\msix"
 $assetsSrc = Join-Path $msixSrc "Assets"
 $manifestSrc = Join-Path $msixSrc "AppxManifest.xml"
@@ -42,6 +49,7 @@ function Find-WindowsSdkTool {
 $makeAppx = Find-WindowsSdkTool "makeappx.exe"
 if (-not $makeAppx) { throw "Windows SDK makeappx.exe not found." }
 $makePri = Find-WindowsSdkTool "makepri.exe"
+if (-not $makePri) { throw "Windows SDK makepri.exe not found." }
 
 $destDir = if ([IO.Path]::IsPathRooted($Destination)) { $Destination } else { Join-Path $repoRoot $Destination }
 New-Item -ItemType Directory -Path $destDir -Force | Out-Null
@@ -79,32 +87,30 @@ try {
 }
 
 # Build a SINGLE unified resources.pri for standalone MSIX by removing <packaging> (autoResourcePackage).
-if ($makePri) {
-    $priCfg = Join-Path $destDir "priconfig-$Architecture.xml"
-    & $makePri.FullName createconfig /cf $priCfg /dq en-US /o | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed." }
-    $priXml = New-Object System.Xml.XmlDocument
-    $priXml.PreserveWhitespace = $true
-    $priXml.Load($priCfg)
-    $pkgNode = $priXml.DocumentElement["packaging"]
-    if ($pkgNode) {
-        [void]$priXml.DocumentElement.RemoveChild($pkgNode)
-    }
-    $priWriter = New-Object System.IO.StreamWriter($priCfg, $false, $utf8NoBom)
-    try {
-        $priXml.Save($priWriter)
-    } finally {
-        $priWriter.Dispose()
-    }
-    & $makePri.FullName new /pr $stageDir /cf $priCfg /mn $stageManifest /of (Join-Path $stageDir "resources.pri") /o | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "makepri new failed." }
-    Remove-Item -LiteralPath $priCfg -Force -ErrorAction SilentlyContinue
+$priCfg = Join-Path $destDir "priconfig-$Architecture.xml"
+& $makePri.FullName createconfig /cf $priCfg /dq en-US /o | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed." }
+$priXml = New-Object System.Xml.XmlDocument
+$priXml.PreserveWhitespace = $true
+$priXml.Load($priCfg)
+$pkgNode = $priXml.DocumentElement["packaging"]
+if ($pkgNode) {
+    [void]$priXml.DocumentElement.RemoveChild($pkgNode)
+}
+$priWriter = New-Object System.IO.StreamWriter($priCfg, $false, $utf8NoBom)
+try {
+    $priXml.Save($priWriter)
+} finally {
+    $priWriter.Dispose()
+}
+& $makePri.FullName new /pr $stageDir /cf $priCfg /mn $stageManifest /of (Join-Path $stageDir "resources.pri") /o | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "makepri new failed." }
+Remove-Item -LiteralPath $priCfg -Force -ErrorAction SilentlyContinue
 
-    # Verify zero split scale/language PRI files exist in the flat MSIX staging folder.
-    $strayPris = @(Get-ChildItem -LiteralPath $stageDir -Filter "resources.*.pri" -ErrorAction SilentlyContinue)
-    if ($strayPris.Count -gt 0) {
-        throw ("Unexpected split PRI files generated: " + (($strayPris | ForEach-Object { $_.Name }) -join ", "))
-    }
+# Verify zero split scale/language PRI files exist in the flat MSIX staging folder.
+$strayPris = @(Get-ChildItem -LiteralPath $stageDir -Filter "resources.*.pri" -ErrorAction SilentlyContinue)
+if ($strayPris.Count -gt 0) {
+    throw ("Unexpected split PRI files generated: " + (($strayPris | ForEach-Object { $_.Name }) -join ", "))
 }
 
 $msixPath = Join-Path $destDir "ContextActions_${Version}_${Architecture}.msix"

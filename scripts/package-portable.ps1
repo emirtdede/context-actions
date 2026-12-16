@@ -19,6 +19,7 @@ if ([BitConverter]::ToUInt32($binaryBytes, $peOffset) -ne 0x4550 -or $machine -n
     throw "The binary is not a PE executable for $Architecture."
 }
 $folder = Join-Path $Destination "Context Actions $Architecture"
+if (Test-Path $folder) { Remove-Item -Recurse -Force $folder }
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $exe = Join-Path $folder "Context Actions.exe"
 Copy-Item -LiteralPath $source -Destination $exe -Force
@@ -57,7 +58,9 @@ $sbom = [ordered]@{
     components = @($components | Where-Object { $_.type -ne "application" })
     dependencies = @($dependencies)
 }
-$sbom | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $folder "sbom.cdx.json") -Encoding utf8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$sbomJson = $sbom | ConvertTo-Json -Depth 8
+[IO.File]::WriteAllText((Join-Path $folder "sbom.cdx.json"), $sbomJson, $utf8NoBom)
 $binaryHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 "$binaryHash  Context Actions.exe" | Set-Content -LiteralPath (Join-Path $folder "SHA256SUMS.txt") -Encoding ascii
 $zip = Join-Path $Destination "Context Actions $Architecture.zip"

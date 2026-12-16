@@ -48,6 +48,7 @@ pub(super) struct InstallConfig {
     pub(super) start_menu_shortcut: bool,
     pub(super) autostart: bool,
     pub(super) locale: Locale,
+    pub(super) write_language_pref: bool,
 }
 
 #[derive(Clone)]
@@ -103,6 +104,36 @@ pub(super) fn detect_existing_install() -> Option<ExistingInstall> {
     })
 }
 
+fn is_reserved_dos_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub(super) fn validate_install_dir(
     raw: &Path,
     locale: Locale,
@@ -117,6 +148,14 @@ pub(super) fn validate_install_dir(
         }
         .into());
     }
+    if text.chars().any(char::is_control) {
+        return Err(if tr {
+            "Kurulum yolu geçersiz kontrol karakterleri içeremez."
+        } else {
+            "Install folder cannot contain control characters."
+        }
+        .into());
+    }
     let path = PathBuf::from(&text);
     if !path.is_absolute() {
         return Err(if tr {
@@ -125,6 +164,61 @@ pub(super) fn validate_install_dir(
             "Install folder must be an absolute path."
         }
         .into());
+    }
+    // Validate raw segments BEFORE Path::components() normalizes away intermediate `.`
+    // or trailing Win32 dots/spaces that silently map to system folders or invalid names.
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return Err(if tr {
+            "Kurulum klasörü yerel bir sürücü yolu (ör. C:\\...) olmalıdır."
+        } else {
+            "Install folder must be a local drive path (e.g. C:\\...)."
+        }
+        .into());
+    }
+    for raw_seg in text[3..].split(['\\', '/']) {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        if raw_seg == "." || raw_seg == ".." {
+            return Err(if tr {
+                "Kurulum yolu göreceli (. veya ..) klasör içeremez."
+            } else {
+                "Install folder cannot contain relative (. or ..) segments."
+            }
+            .into());
+        }
+        if raw_seg.ends_with('.') || raw_seg.ends_with(' ') {
+            return Err(if tr {
+                "Kurulum klasör adları nokta veya boşluk ile bitemez."
+            } else {
+                "Install folder names cannot end with a dot or space."
+            }
+            .into());
+        }
+        if raw_seg
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err(if tr {
+                "Kurulum klasörü geçersiz Windows dosya yolu karakterleri içeremez."
+            } else {
+                "Install folder contains illegal Windows path characters."
+            }
+            .into());
+        }
+        if is_reserved_dos_name(raw_seg) {
+            return Err(if tr {
+                "Kurulum yolu ayrılmış Windows aygıt adlarını (CON, NUL, COM1 vb.) içeremez."
+            } else {
+                "Install folder cannot contain reserved Windows device names."
+            }
+            .into());
+        }
     }
     let mut normal_count = 0usize;
     let mut has_disk_prefix = false;
@@ -144,8 +238,11 @@ pub(super) fn validate_install_dir(
             Component::RootDir => {}
             Component::Normal(seg) => {
                 normal_count += 1;
-                let seg_lower = seg.to_string_lossy().to_ascii_lowercase();
-                if matches!(seg_lower.as_str(), "windows" | "system32" | "syswow64") {
+                let seg_clean = seg
+                    .to_string_lossy()
+                    .trim_end_matches(['.', ' '])
+                    .to_ascii_lowercase();
+                if matches!(seg_clean.as_str(), "windows" | "system32" | "syswow64") {
                     return Err(if tr {
                         "Sistem klasörleri kurulum hedefi olarak kullanılamaz."
                     } else {
@@ -254,6 +351,8 @@ pub(super) fn run_install(
     let target_exe = target_dir.join(EXE_NAME);
     let same_file = same_path(&source_exe, &target_exe);
     let backup_exe = target_dir.join("Context Actions.exe.bak");
+    let mut had_existing = false;
+    let mut replaced_binary = false;
     if !same_file {
         let tmp_exe = target_dir.join("Context Actions.exe.tmp");
         let copied = fs::copy(&source_exe, &tmp_exe)
@@ -265,7 +364,7 @@ pub(super) fn run_install(
             let _ = fs::remove_file(&tmp_exe);
             return Err("Staged executable size verification failed.".into());
         }
-        let had_existing = target_exe.exists();
+        had_existing = target_exe.exists();
         if had_existing {
             let _ = fs::remove_file(&backup_exe);
             fs::rename(&target_exe, &backup_exe)
@@ -278,34 +377,55 @@ pub(super) fn run_install(
             }
             return Err(format!("Atomic binary replacement failed: {err}"));
         }
+        replaced_binary = true;
+    }
+
+    // Keep backup_exe until shortcuts, Apps & Features registration, and autostart all succeed
+    // so any failure rolls back the installed executable cleanly.
+    let post_steps = (|| -> std::result::Result<(), String> {
+        if let Some(src_dir) = source_exe.parent() {
+            for doc in DOC_FILES {
+                let src_doc = src_dir.join(doc);
+                let dst_doc = target_dir.join(doc);
+                if src_doc.exists() && !same_path(&src_doc, &dst_doc) {
+                    let _ = fs::copy(&src_doc, &dst_doc);
+                }
+            }
+        }
+
+        report(74, ProgressStage::Shortcuts);
+        if cfg.desktop_shortcut
+            && let Some(desktop) = known_folder(&FOLDERID_Desktop)
+        {
+            create_shortcut(&desktop.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
+        }
+        if cfg.start_menu_shortcut
+            && let Some(programs) = known_folder(&FOLDERID_Programs)
+        {
+            create_shortcut(&programs.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
+        }
+        register_uninstall_entry(&target_dir, &target_exe)?;
+        set_autostart_entry(&target_exe, cfg.autostart)?;
+        Ok(())
+    })();
+
+    if let Err(err) = post_steps {
+        if replaced_binary {
+            let _ = fs::remove_file(&target_exe);
+            if had_existing {
+                let _ = fs::rename(&backup_exe, &target_exe);
+            }
+        }
+        return Err(err);
+    }
+
+    if had_existing {
         let _ = fs::remove_file(&backup_exe);
     }
 
-    if let Some(src_dir) = source_exe.parent() {
-        for doc in DOC_FILES {
-            let src_doc = src_dir.join(doc);
-            let dst_doc = target_dir.join(doc);
-            if src_doc.exists() && !same_path(&src_doc, &dst_doc) {
-                let _ = fs::copy(&src_doc, &dst_doc);
-            }
-        }
-    }
-
-    report(74, ProgressStage::Shortcuts);
-    if cfg.desktop_shortcut
-        && let Some(desktop) = known_folder(&FOLDERID_Desktop)
+    if cfg.write_language_pref
+        && let Some(lang_idx) = cfg.locale.app_pref_language()
     {
-        create_shortcut(&desktop.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
-    }
-    if cfg.start_menu_shortcut
-        && let Some(programs) = known_folder(&FOLDERID_Programs)
-    {
-        create_shortcut(&programs.join(SHORTCUT_NAME), &target_exe, &target_dir)?;
-    }
-    register_uninstall_entry(&target_dir, &target_exe)?;
-    set_autostart_entry(&target_exe, cfg.autostart)?;
-
-    if let Some(lang_idx) = cfg.locale.app_pref_language() {
         menu::load_settings();
         menu::Preference::Language.set(lang_idx);
     }
@@ -327,14 +447,14 @@ pub(super) fn run_uninstall(
     let mut deferred_self_dir = None;
 
     // Remove the installed executable BEFORE deleting Apps & Features registration so a locked
-    // binary never leaves the app orphaned on disk without an uninstaller entry.
+    // binary or invalid InstallLocation never silently orphans files while erasing registration.
     report(42, ProgressStage::RemoveFiles);
     if let Some(dir) = target_dir
-        && validate_install_dir(&dir, Locale::En).is_ok()
         && dir.exists()
     {
-        let installed_exe = dir.join(EXE_NAME);
-        let backup_exe = dir.join("Context Actions.exe.bak");
+        let validated_dir = validate_install_dir(&dir, Locale::En)?;
+        let installed_exe = validated_dir.join(EXE_NAME);
+        let backup_exe = validated_dir.join("Context Actions.exe.bak");
         let self_exe = std::env::current_exe().ok();
         let is_self = self_exe
             .as_ref()
@@ -342,9 +462,9 @@ pub(super) fn run_uninstall(
         if is_self {
             let _ = fs::remove_file(&backup_exe);
             for doc in DOC_FILES {
-                let _ = fs::remove_file(dir.join(doc));
+                let _ = fs::remove_file(validated_dir.join(doc));
             }
-            deferred_self_dir = Some(dir);
+            deferred_self_dir = Some(validated_dir);
         } else {
             if installed_exe.exists() {
                 fs::remove_file(&installed_exe)
@@ -352,9 +472,9 @@ pub(super) fn run_uninstall(
             }
             let _ = fs::remove_file(&backup_exe);
             for doc in DOC_FILES {
-                let _ = fs::remove_file(dir.join(doc));
+                let _ = fs::remove_file(validated_dir.join(doc));
             }
-            let _ = fs::remove_dir(&dir);
+            let _ = fs::remove_dir(&validated_dir);
         }
     }
 
@@ -387,6 +507,7 @@ fn system32_dir() -> PathBuf {
 }
 
 pub(super) fn schedule_self_cleanup(dir: &Path) {
+    use std::os::windows::process::CommandExt;
     if validate_install_dir(dir, Locale::En).is_err() {
         return;
     }
@@ -396,14 +517,15 @@ pub(super) fn schedule_self_cleanup(dir: &Path) {
     let ping_exe = sys32.join("ping.exe");
     // Launch cmd.exe and ping.exe strictly from System32 and pass target paths via environment
     // variables so search-order hijacking and cmd metacharacter parsing are impossible.
+    // Use raw_arg with /S /C "..." so Rust's MSVC argv escaping does not emit \" sequences that
+    // cmd.exe fails to parse (which would otherwise fail with exit code 123).
     let _ = Command::new(&cmd_exe)
         .env("VELLIUM_CLEANUP_PING", &ping_exe)
         .env("VELLIUM_CLEANUP_EXE", &exe)
         .env("VELLIUM_CLEANUP_DIR", dir)
-        .args([
-            "/C",
-            "\"%VELLIUM_CLEANUP_PING%\" -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1",
-        ])
+        .raw_arg(
+            "/S /C \"\"%VELLIUM_CLEANUP_PING%\" -n 3 127.0.0.1 >nul & del /f /q \"%VELLIUM_CLEANUP_EXE%\" >nul 2>&1 & rmdir \"%VELLIUM_CLEANUP_DIR%\" >nul 2>&1\"",
+        )
         .creation_flags_no_window()
         .spawn();
 }

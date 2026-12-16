@@ -2,7 +2,7 @@
 use super::{REQUESTS, Request, Selection, copy, text};
 use std::cell::Cell;
 use std::sync::{
-    Mutex,
+    Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 use std::time::Instant;
@@ -12,6 +12,7 @@ use windows::{
         Foundation::*,
         Globalization::GetUserDefaultUILanguage,
         Graphics::Gdi::{COLOR_WINDOW, GetSysColor},
+        Storage::Packaging::Appx::GetCurrentPackageFullName,
         System::{Com::*, Registry::*},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -193,14 +194,38 @@ thread_local! {
     static APP_ICON_SMALL: Cell<Option<HICON>> = const { Cell::new(None) };
 }
 
+enum MsixStartupOp {
+    Refresh {
+        notify_hwnd: isize,
+        notify_msg: u32,
+    },
+    Set {
+        notify_hwnd: isize,
+        notify_msg: u32,
+        enable: bool,
+    },
+}
+
+struct MsixStartupQueue {
+    running: bool,
+    pending: Option<MsixStartupOp>,
+}
+
+static MSIX_PACKAGED: OnceLock<bool> = OnceLock::new();
 static MSIX_STARTUP_ENABLED: AtomicBool = AtomicBool::new(false);
-static MSIX_STARTUP_BUSY: AtomicBool = AtomicBool::new(false);
+static MSIX_STARTUP_QUEUE: Mutex<MsixStartupQueue> = Mutex::new(MsixStartupQueue {
+    running: false,
+    pending: None,
+});
 
 pub(super) fn is_msix_packaged() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("AppxManifest.xml").is_file()))
-        .unwrap_or(false)
+    *MSIX_PACKAGED.get_or_init(|| {
+        let mut length = 0_u32;
+        // SAFETY: Querying required length with NULL buffer is the canonical Windows API
+        // check for MSIX/AppX package identity (returns APPMODEL_ERROR_NO_PACKAGE when unpackaged).
+        let err = unsafe { GetCurrentPackageFullName(&mut length, None) };
+        err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_SUCCESS
+    })
 }
 
 fn high_contrast_light_caption() -> bool {
@@ -468,13 +493,19 @@ pub(super) fn refresh_tray_icon(hwnd: HWND) {
     }
 }
 
-pub(super) fn restore_defaults(hwnd: HWND) {
+pub(super) fn restore_defaults(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32) {
     save_preferences(DEFAULTS);
     save_transform_mask(ALL_TRANSFORMS_MASK);
     save_transform_order(default_transform_order());
     ENABLED.store(true, Relaxed);
     refresh_tray_icon(hwnd);
-    if has_startup_entry() {
+    if is_msix_packaged() {
+        enqueue_msix_startup(MsixStartupOp::Set {
+            notify_hwnd: notify_hwnd.0 as isize,
+            notify_msg,
+            enable: false,
+        });
+    } else if has_startup_entry() {
         toggle_startup(hwnd, true);
     }
 }
@@ -720,40 +751,123 @@ fn save_preferences(value: u32) {
     }
 }
 
-pub(super) fn refresh_msix_startup_async(notify_hwnd: HWND, notify_msg: u32) {
-    if !is_msix_packaged() {
+fn enqueue_msix_startup(op: MsixStartupOp) {
+    let should_spawn = {
+        let Ok(mut q) = MSIX_STARTUP_QUEUE.lock() else {
+            return;
+        };
+        // Never let a passive Refresh overwrite an explicit user Set request.
+        let overwrite = !matches!(
+            (&q.pending, &op),
+            (
+                Some(MsixStartupOp::Set { .. }),
+                MsixStartupOp::Refresh { .. }
+            )
+        );
+        if overwrite {
+            q.pending = Some(op);
+        }
+        if q.running {
+            false
+        } else {
+            q.running = true;
+            true
+        }
+    };
+    if !should_spawn {
         return;
     }
-    if MSIX_STARTUP_BUSY.swap(true, Relaxed) {
-        return;
-    }
-    let target = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
         // SAFETY: Dedicated MTA background thread so WinRT StartupTask never blocks WH_MOUSE_LL on the UI thread.
         let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let state = StartupTask::GetAsync(h!("ContextActionsStartup"))
-            .ok()
-            .and_then(|op| op.join().ok())
-            .and_then(|task| task.State().ok());
+        loop {
+            let next = {
+                let Ok(mut q) = MSIX_STARTUP_QUEUE.lock() else {
+                    break;
+                };
+                match q.pending.take() {
+                    Some(op) => op,
+                    None => {
+                        q.running = false;
+                        break;
+                    }
+                }
+            };
+            match next {
+                MsixStartupOp::Refresh {
+                    notify_hwnd,
+                    notify_msg,
+                } => {
+                    let state = StartupTask::GetAsync(h!("ContextActionsStartup"))
+                        .ok()
+                        .and_then(|op| op.join().ok())
+                        .and_then(|task| task.State().ok());
+                    let enabled = matches!(
+                        state,
+                        Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+                    );
+                    MSIX_STARTUP_ENABLED.store(enabled, Relaxed);
+                    post_msix_startup_sync(notify_hwnd, notify_msg, 0);
+                }
+                MsixStartupOp::Set {
+                    notify_hwnd,
+                    notify_msg,
+                    enable,
+                } => {
+                    let result = (|| -> Option<StartupTaskState> {
+                        let task = StartupTask::GetAsync(h!("ContextActionsStartup"))
+                            .ok()?
+                            .join()
+                            .ok()?;
+                        if enable {
+                            task.RequestEnableAsync().ok()?.join().ok()
+                        } else {
+                            let _ = task.Disable();
+                            task.State().ok()
+                        }
+                    })();
+                    let now_enabled = matches!(
+                        result,
+                        Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+                    );
+                    MSIX_STARTUP_ENABLED.store(now_enabled, Relaxed);
+                    let open_settings_uri = match result {
+                        Some(
+                            StartupTaskState::DisabledByUser | StartupTaskState::DisabledByPolicy,
+                        ) if enable => 1_usize,
+                        None if enable => 1_usize,
+                        _ => 0_usize,
+                    };
+                    post_msix_startup_sync(notify_hwnd, notify_msg, open_settings_uri);
+                }
+            }
+        }
         if init {
             // SAFETY: Matches CoInitializeEx on this background thread.
             unsafe { CoUninitialize() };
         }
-        let enabled = matches!(
-            state,
-            Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
-        );
-        MSIX_STARTUP_ENABLED.store(enabled, Relaxed);
-        MSIX_STARTUP_BUSY.store(false, Relaxed);
-        if target != 0 && notify_msg != 0 {
-            // SAFETY: Posts a non-blocking refresh notification to our Settings HWND if still alive.
-            unsafe {
-                let hwnd = HWND(target as _);
-                if IsWindow(Some(hwnd)).as_bool() {
-                    let _ = PostMessageW(Some(hwnd), notify_msg, WPARAM(0), LPARAM(0));
-                }
+    });
+}
+
+fn post_msix_startup_sync(target: isize, notify_msg: u32, open_settings_uri: usize) {
+    if target != 0 && notify_msg != 0 {
+        // SAFETY: Posts a non-blocking refresh notification to our Settings HWND if still alive.
+        unsafe {
+            let hwnd = HWND(target as _);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = PostMessageW(Some(hwnd), notify_msg, WPARAM(open_settings_uri), LPARAM(0));
             }
         }
+    }
+}
+
+pub(super) fn refresh_msix_startup_async(notify_hwnd: HWND, notify_msg: u32) {
+    if !is_msix_packaged() {
+        return;
+    }
+    enqueue_msix_startup(MsixStartupOp::Refresh {
+        notify_hwnd: notify_hwnd.0 as isize,
+        notify_msg,
     });
 }
 
@@ -793,54 +907,10 @@ pub(super) fn has_startup_entry() -> bool {
 
 pub(super) fn toggle_startup_async(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32, enabled: bool) {
     if is_msix_packaged() {
-        if MSIX_STARTUP_BUSY.swap(true, Relaxed) {
-            return;
-        }
-        let target = notify_hwnd.0 as isize;
-        std::thread::spawn(move || {
-            // SAFETY: Runs WinRT StartupTask off the UI thread so WH_MOUSE_LL is never blocked.
-            let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            let result = (|| -> Option<StartupTaskState> {
-                let task = StartupTask::GetAsync(h!("ContextActionsStartup"))
-                    .ok()?
-                    .join()
-                    .ok()?;
-                if enabled {
-                    let _ = task.Disable();
-                    task.State().ok()
-                } else {
-                    task.RequestEnableAsync().ok()?.join().ok()
-                }
-            })();
-            if init {
-                // SAFETY: Matches CoInitializeEx on this background thread.
-                unsafe { CoUninitialize() };
-            }
-            let now_enabled = matches!(
-                result,
-                Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
-            );
-            MSIX_STARTUP_ENABLED.store(now_enabled, Relaxed);
-            MSIX_STARTUP_BUSY.store(false, Relaxed);
-            let open_settings_uri = match result {
-                Some(StartupTaskState::DisabledByUser | StartupTaskState::DisabledByPolicy)
-                    if !enabled =>
-                {
-                    1_usize
-                }
-                None => 1_usize,
-                _ => 0_usize,
-            };
-            if target != 0 && notify_msg != 0 {
-                // SAFETY: Posts completion state to our Settings HWND on the UI thread.
-                unsafe {
-                    let h = HWND(target as _);
-                    if IsWindow(Some(h)).as_bool() {
-                        let _ =
-                            PostMessageW(Some(h), notify_msg, WPARAM(open_settings_uri), LPARAM(0));
-                    }
-                }
-            }
+        enqueue_msix_startup(MsixStartupOp::Set {
+            notify_hwnd: notify_hwnd.0 as isize,
+            notify_msg,
+            enable: !enabled,
         });
         return;
     }

@@ -31,7 +31,7 @@ use windows::{
             HiDpi::*,
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
-                VK_CONTROL, VK_ESCAPE, VK_RETURN,
+                VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -187,6 +187,9 @@ struct UiState {
     error_copied: bool,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    focused_hit: Option<Hit>,
+    lang_focus_idx: usize,
+    locale_changed: bool,
     worker_busy: bool,
     fast_timer: bool,
 }
@@ -195,9 +198,12 @@ impl UiState {
     fn new(mode: Mode, initial_dir: Option<PathBuf>) -> Self {
         let now = Instant::now();
         let existing = detect_existing_install();
+        let autostart = existing.is_some() && crate::menu::has_startup_entry();
         let dir = initial_dir
             .or_else(|| existing.as_ref().map(|e| e.install_dir.clone()))
             .unwrap_or_else(default_install_dir);
+        let locale = Locale::detect_system();
+        let lang_focus_idx = LOCALES.iter().position(|&l| l == locale).unwrap_or(0);
         Self {
             mode,
             screen: match mode {
@@ -209,12 +215,12 @@ impl UiState {
             reduced_motion: !animations_enabled(),
             high_contrast: high_contrast_enabled(),
             scale: 1.0,
-            locale: Locale::detect_system(),
+            locale,
             existing,
             install_dir: dir.to_string_lossy().into_owned(),
             desktop_shortcut: true,
             start_menu_shortcut: true,
-            autostart: false,
+            autostart,
             delete_user_data: false,
             deleted_data_result: false,
             options_open: false,
@@ -233,6 +239,9 @@ impl UiState {
             error_copied: false,
             hover: None,
             pressed: None,
+            focused_hit: None,
+            lang_focus_idx,
+            locale_changed: false,
             worker_busy: false,
             fast_timer: false,
         }
@@ -252,6 +261,7 @@ impl UiState {
         self.path_focused = false;
         self.hover = None;
         self.pressed = None;
+        self.focused_hit = None;
         if next != Screen::Welcome {
             self.options_open = false;
             self.options_anim = 0.0;
@@ -266,6 +276,7 @@ impl UiState {
         self.options_open = open;
         self.options_anim_at = Instant::now();
         self.lang_menu_open = false;
+        self.focused_hit = None;
         if !open {
             self.path_focused = false;
         }
@@ -759,6 +770,7 @@ fn start_install_worker(hwnd: HWND, st: &mut UiState) {
         start_menu_shortcut: st.start_menu_shortcut,
         autostart: st.autostart,
         locale: st.locale,
+        write_language_pref: st.existing.is_none() || st.locale_changed,
     };
     st.worker_busy = true;
     st.progress_is_uninstall = false;
@@ -861,10 +873,17 @@ fn handle_click(hwnd: HWND, hit: Hit) {
             }
             Hit::OptionsToggle => st.set_options_open(true),
             Hit::HideOptions => st.set_options_open(false),
-            Hit::LangDropdown => st.lang_menu_open = !st.lang_menu_open,
+            Hit::LangDropdown => {
+                st.lang_menu_open = !st.lang_menu_open;
+                if st.lang_menu_open {
+                    st.lang_focus_idx = LOCALES.iter().position(|&l| l == st.locale).unwrap_or(0);
+                }
+            }
             Hit::LangOption(idx) => {
                 if let Some(&loc) = LOCALES.get(idx) {
                     st.locale = loc;
+                    st.locale_changed = true;
+                    st.lang_focus_idx = idx;
                     st.lang_menu_open = false;
                     update_window_title(hwnd, st);
                 }
@@ -1159,16 +1178,66 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_KEYDOWN => {
                 let vk = wp.0 as u16;
+                let lang_open =
+                    STATE.with(|cell| cell.borrow().as_ref().is_some_and(|st| st.lang_menu_open));
+                if lang_open {
+                    if vk == VK_ESCAPE.0 {
+                        STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.lang_menu_open = false;
+                            }
+                        });
+                        render_layered(hwnd);
+                    } else if vk == VK_DOWN.0 {
+                        STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.lang_focus_idx = (st.lang_focus_idx + 1) % LOCALES.len();
+                            }
+                        });
+                        render_layered(hwnd);
+                    } else if vk == VK_UP.0 {
+                        STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.lang_focus_idx =
+                                    (st.lang_focus_idx + LOCALES.len() - 1) % LOCALES.len();
+                            }
+                        });
+                        render_layered(hwnd);
+                    } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                        let idx = STATE.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .map_or(0, |st| st.lang_focus_idx.min(LOCALES.len() - 1))
+                        });
+                        handle_click(hwnd, Hit::LangOption(idx));
+                    } else if vk == VK_TAB.0 {
+                        let backward = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                        STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.lang_menu_open = false;
+                                advance_installer_focus(st, backward);
+                            }
+                        });
+                        render_layered(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_TAB.0 {
+                    let backward = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                    STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            advance_installer_focus(st, backward);
+                        }
+                    });
+                    render_layered(hwnd);
+                    return LRESULT(0);
+                }
                 if vk == VK_ESCAPE.0 {
                     let consumed = STATE.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let Some(st) = guard.as_mut() else {
                             return false;
                         };
-                        if st.lang_menu_open {
-                            st.lang_menu_open = false;
-                            return true;
-                        }
                         if st.options_open {
                             st.set_options_open(false);
                             return true;
@@ -1247,16 +1316,38 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     }
                     return LRESULT(0);
                 }
+                if vk == VK_SPACE.0 {
+                    let act = STATE.with(|cell| {
+                        cell.borrow().as_ref().and_then(|st| {
+                            if st.path_focused {
+                                None
+                            } else {
+                                st.focused_hit
+                            }
+                        })
+                    });
+                    if let Some(hit) = act {
+                        handle_click(hwnd, hit);
+                    }
+                    return LRESULT(0);
+                }
                 if vk == VK_RETURN.0 {
                     let act = STATE.with(|cell| {
-                        cell.borrow().as_ref().and_then(|st| match st.screen {
-                            Screen::Welcome if st.options_open => Some(Hit::OptionsInstallCta),
-                            Screen::Welcome
-                            | Screen::Done
-                            | Screen::Uninstall
-                            | Screen::Uninstalled
-                            | Screen::Failed => Some(Hit::PrimaryCta),
-                            Screen::Progress => None,
+                        cell.borrow().as_ref().and_then(|st| {
+                            if let Some(focused) = st.focused_hit
+                                && focused != Hit::PathInput
+                            {
+                                return Some(focused);
+                            }
+                            match st.screen {
+                                Screen::Welcome if st.options_open => Some(Hit::OptionsInstallCta),
+                                Screen::Welcome
+                                | Screen::Done
+                                | Screen::Uninstall
+                                | Screen::Uninstalled
+                                | Screen::Failed => Some(Hit::PrimaryCta),
+                                Screen::Progress => None,
+                            }
                         })
                     });
                     if let Some(hit) = act {
@@ -1311,6 +1402,242 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
         }
+    }
+}
+
+fn focusable_hits(st: &UiState) -> Vec<Hit> {
+    match st.screen {
+        Screen::Welcome if st.options_open => vec![
+            Hit::HideOptions,
+            Hit::LangDropdown,
+            Hit::PathInput,
+            Hit::BrowseDir,
+            Hit::CheckDesktop,
+            Hit::CheckStartMenu,
+            Hit::CheckAutostart,
+            Hit::OptionsInstallCta,
+        ],
+        Screen::Welcome => vec![
+            Hit::PrimaryCta,
+            Hit::OptionsToggle,
+            Hit::Minimize,
+            Hit::Close,
+        ],
+        Screen::Progress => vec![Hit::Minimize],
+        Screen::Done => vec![
+            Hit::PrimaryCta,
+            Hit::SecondaryCta,
+            Hit::Minimize,
+            Hit::Close,
+        ],
+        Screen::Uninstall => vec![
+            Hit::CheckDeleteData,
+            Hit::PrimaryCta,
+            Hit::SecondaryCta,
+            Hit::LangDropdown,
+            Hit::Minimize,
+            Hit::Close,
+        ],
+        Screen::Uninstalled => vec![Hit::PrimaryCta, Hit::Minimize, Hit::Close],
+        Screen::Failed => vec![Hit::CopyError, Hit::PrimaryCta, Hit::Minimize, Hit::Close],
+    }
+}
+
+fn advance_installer_focus(st: &mut UiState, backward: bool) {
+    let items = focusable_hits(st);
+    if items.is_empty() {
+        st.focused_hit = None;
+        st.path_focused = false;
+        return;
+    }
+    let next = match st
+        .focused_hit
+        .and_then(|h| items.iter().position(|&item| item == h))
+    {
+        Some(idx) if backward => {
+            if idx == 0 {
+                items.len() - 1
+            } else {
+                idx - 1
+            }
+        }
+        Some(idx) => (idx + 1) % items.len(),
+        None if backward => items.len() - 1,
+        None => 0,
+    };
+    st.focused_hit = Some(items[next]);
+    st.path_focused = st.focused_hit == Some(Hit::PathInput);
+}
+
+#[derive(Clone, Copy)]
+struct InstallerPalette {
+    hc: bool,
+    card_bg: D2D1_COLOR_F,
+    sheet_bg: D2D1_COLOR_F,
+    inner_card_bg: D2D1_COLOR_F,
+    inner_card_hover_bg: D2D1_COLOR_F,
+    input_bg: D2D1_COLOR_F,
+    popup_bg: D2D1_COLOR_F,
+    popup_item_hover: D2D1_COLOR_F,
+    popup_item_active: D2D1_COLOR_F,
+    text_primary: D2D1_COLOR_F,
+    text_body: D2D1_COLOR_F,
+    text_muted: D2D1_COLOR_F,
+    text_on_hover: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    border_hover: D2D1_COLOR_F,
+    divider: D2D1_COLOR_F,
+    rim: D2D1_COLOR_F,
+    primary_bg: D2D1_COLOR_F,
+    primary_hover_bg: D2D1_COLOR_F,
+    primary_fg: D2D1_COLOR_F,
+    primary_border: D2D1_COLOR_F,
+    soft_bg: D2D1_COLOR_F,
+    soft_hover_bg: D2D1_COLOR_F,
+    soft_fg: D2D1_COLOR_F,
+    soft_hover_fg: D2D1_COLOR_F,
+    soft_border: D2D1_COLOR_F,
+    soft_hover_border: D2D1_COLOR_F,
+    check_on_bg: D2D1_COLOR_F,
+    check_on_fg: D2D1_COLOR_F,
+    check_off_bg: D2D1_COLOR_F,
+    check_border: D2D1_COLOR_F,
+    check_hover_border: D2D1_COLOR_F,
+    link_hover_bg: D2D1_COLOR_F,
+    link_fg: D2D1_COLOR_F,
+    link_hover_fg: D2D1_COLOR_F,
+    close_hover_bg: D2D1_COLOR_F,
+    close_hover_fg: D2D1_COLOR_F,
+    logo_bg: D2D1_COLOR_F,
+    logo_border: D2D1_COLOR_F,
+    logo_fg: D2D1_COLOR_F,
+    burst_halo: D2D1_COLOR_F,
+    burst_bg: D2D1_COLOR_F,
+    burst_fg: D2D1_COLOR_F,
+    error_bg: D2D1_COLOR_F,
+    error_border: D2D1_COLOR_F,
+    error_fg: D2D1_COLOR_F,
+    progress_track: D2D1_COLOR_F,
+    progress_fill: D2D1_COLOR_F,
+    focus_ring: D2D1_COLOR_F,
+}
+
+fn with_alpha(mut c: D2D1_COLOR_F, opacity: f32) -> D2D1_COLOR_F {
+    c.a *= opacity;
+    c
+}
+
+fn installer_palette(hc: bool) -> InstallerPalette {
+    if hc {
+        // SAFETY: Standard Windows High Contrast system colors support both Light (Desert) and Dark themes.
+        unsafe {
+            let win = colorref_to_d2d(COLORREF(GetSysColor(COLOR_WINDOW)), 1.0);
+            let txt = colorref_to_d2d(COLORREF(GetSysColor(COLOR_WINDOWTEXT)), 1.0);
+            let hi = colorref_to_d2d(COLORREF(GetSysColor(COLOR_HIGHLIGHT)), 1.0);
+            let hitxt = colorref_to_d2d(COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT)), 1.0);
+            return InstallerPalette {
+                hc: true,
+                card_bg: win,
+                sheet_bg: win,
+                inner_card_bg: win,
+                inner_card_hover_bg: hi,
+                input_bg: win,
+                popup_bg: win,
+                popup_item_hover: hi,
+                popup_item_active: hi,
+                text_primary: txt,
+                text_body: txt,
+                text_muted: txt,
+                text_on_hover: hitxt,
+                border: txt,
+                border_hover: hi,
+                divider: txt,
+                rim: txt,
+                primary_bg: hi,
+                primary_hover_bg: txt,
+                primary_fg: hitxt,
+                primary_border: txt,
+                soft_bg: win,
+                soft_hover_bg: hi,
+                soft_fg: txt,
+                soft_hover_fg: hitxt,
+                soft_border: txt,
+                soft_hover_border: txt,
+                check_on_bg: hi,
+                check_on_fg: hitxt,
+                check_off_bg: win,
+                check_border: txt,
+                check_hover_border: hi,
+                link_hover_bg: hi,
+                link_fg: txt,
+                link_hover_fg: hitxt,
+                close_hover_bg: hi,
+                close_hover_fg: hitxt,
+                logo_bg: win,
+                logo_border: txt,
+                logo_fg: txt,
+                burst_halo: win,
+                burst_bg: hi,
+                burst_fg: hitxt,
+                error_bg: win,
+                error_border: txt,
+                error_fg: txt,
+                progress_track: win,
+                progress_fill: hi,
+                focus_ring: hi,
+            };
+        }
+    }
+    InstallerPalette {
+        hc: false,
+        card_bg: rgba(17, 17, 19, 1.0),
+        sheet_bg: rgba(28, 28, 31, 1.0),
+        inner_card_bg: rgba(28, 28, 31, 1.0),
+        inner_card_hover_bg: rgba(35, 35, 40, 1.0),
+        input_bg: rgba(17, 17, 19, 1.0),
+        popup_bg: rgba(20, 20, 23, 1.0),
+        popup_item_hover: rgba(255, 255, 255, 0.14),
+        popup_item_active: rgba(255, 255, 255, 0.08),
+        text_primary: rgba(250, 250, 250, 1.0),
+        text_body: rgba(228, 228, 231, 1.0),
+        text_muted: rgba(161, 161, 170, 1.0),
+        text_on_hover: rgba(255, 255, 255, 1.0),
+        border: rgba(255, 255, 255, 0.22),
+        border_hover: rgba(255, 255, 255, 0.42),
+        divider: rgba(255, 255, 255, 0.08),
+        rim: rgba(255, 255, 255, 0.12),
+        primary_bg: rgba(250, 250, 250, 1.0),
+        primary_hover_bg: rgba(255, 255, 255, 1.0),
+        primary_fg: rgba(9, 9, 11, 1.0),
+        primary_border: rgba(0, 0, 0, 0.0),
+        soft_bg: rgba(28, 28, 31, 1.0),
+        soft_hover_bg: rgba(39, 39, 42, 1.0),
+        soft_fg: rgba(250, 250, 250, 1.0),
+        soft_hover_fg: rgba(250, 250, 250, 1.0),
+        soft_border: rgba(255, 255, 255, 0.20),
+        soft_hover_border: rgba(255, 255, 255, 0.32),
+        check_on_bg: rgba(250, 250, 250, 1.0),
+        check_on_fg: rgba(9, 9, 11, 1.0),
+        check_off_bg: rgba(17, 17, 19, 1.0),
+        check_border: rgba(255, 255, 255, 0.28),
+        check_hover_border: rgba(255, 255, 255, 0.48),
+        link_hover_bg: rgba(255, 255, 255, 0.06),
+        link_fg: rgba(212, 212, 216, 1.0),
+        link_hover_fg: rgba(255, 255, 255, 1.0),
+        close_hover_bg: rgba(220, 38, 38, 1.0),
+        close_hover_fg: rgba(255, 255, 255, 1.0),
+        logo_bg: rgba(24, 24, 28, 1.0),
+        logo_border: rgba(255, 255, 255, 0.16),
+        logo_fg: rgba(250, 250, 250, 1.0),
+        burst_halo: rgba(255, 255, 255, 0.08),
+        burst_bg: rgba(250, 250, 250, 1.0),
+        burst_fg: rgba(9, 9, 11, 1.0),
+        error_bg: rgba(239, 68, 68, 0.20),
+        error_border: rgba(239, 68, 68, 0.45),
+        error_fg: rgba(248, 113, 113, 1.0),
+        progress_track: rgba(39, 39, 42, 1.0),
+        progress_fill: rgba(250, 250, 250, 1.0),
+        focus_ring: rgba(255, 255, 255, 0.85),
     }
 }
 
@@ -1780,22 +2107,24 @@ impl InstallerPainter {
         }
     }
 
-    fn draw_app_logo(&self, cx: f32, cy: f32, size: f32, opacity: f32) {
+    fn draw_app_logo(&self, cx: f32, cy: f32, size: f32, opacity: f32, pal: &InstallerPalette) {
         let left = SHADOW_PAD + cx - size * 0.5;
         let top = SHADOW_PAD + cy - size * 0.5;
         let radius = size * 0.24;
-        // Soft monochrome drop shadow behind logo badge.
-        for (spread, dy, a) in [(6.0, 7.0, 0.16), (3.0, 4.0, 0.22)] {
-            self.fill_rr(
-                D2D_RECT_F {
-                    left: left - spread,
-                    top: top + dy - spread * 0.5,
-                    right: left + size + spread,
-                    bottom: top + size + dy + spread * 0.5,
-                },
-                radius + spread * 0.5,
-                rgba(0, 0, 0, a * opacity),
-            );
+        if !pal.hc {
+            // Soft monochrome drop shadow behind logo badge.
+            for (spread, dy, a) in [(6.0, 7.0, 0.16), (3.0, 4.0, 0.22)] {
+                self.fill_rr(
+                    D2D_RECT_F {
+                        left: left - spread,
+                        top: top + dy - spread * 0.5,
+                        right: left + size + spread,
+                        bottom: top + size + dy + spread * 0.5,
+                    },
+                    radius + spread * 0.5,
+                    rgba(0, 0, 0, a * opacity),
+                );
+            }
         }
         let tile = D2D_RECT_F {
             left,
@@ -1803,17 +2132,22 @@ impl InstallerPainter {
             right: left + size,
             bottom: top + size,
         };
-        self.fill_rr(tile, radius, rgba(24, 24, 28, opacity));
-        self.stroke_rr(tile, radius, rgba(255, 255, 255, 0.16 * opacity), 1.0);
+        self.fill_rr(tile, radius, with_alpha(pal.logo_bg, opacity));
+        self.stroke_rr(
+            tile,
+            radius,
+            with_alpha(pal.logo_border, opacity),
+            if pal.hc { 1.5 } else { 1.0 },
+        );
 
-        // Canonical assets/logo.svg geometry (viewBox 0..24) in crisp #FAFAFA.
+        // Canonical assets/logo.svg geometry (viewBox 0..24).
         let pad = size * 0.18;
         let k = (size - pad * 2.0) / 24.0;
         let ox = left + pad;
         let oy = top + pad;
         // SAFETY: Active BeginDraw..EndDraw context on UI thread.
         unsafe {
-            self.brush.SetColor(&rgba(250, 250, 250, opacity));
+            self.brush.SetColor(&with_alpha(pal.logo_fg, opacity));
             self.target.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -1858,7 +2192,7 @@ impl InstallerPainter {
         }
     }
 
-    fn draw_check_burst(&self, cx: f32, cy: f32, size: f32, opacity: f32) {
+    fn draw_check_burst(&self, cx: f32, cy: f32, size: f32, opacity: f32, pal: &InstallerPalette) {
         let k = size / 96.0;
         let center = Vector2 {
             X: SHADOW_PAD + cx,
@@ -1866,31 +2200,33 @@ impl InstallerPainter {
         };
         // SAFETY: Active BeginDraw..EndDraw context on UI thread.
         unsafe {
-            // Drop shadow under badge.
-            self.brush.SetColor(&rgba(0, 0, 0, 0.32 * opacity));
-            self.target.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 {
-                        X: center.X,
-                        Y: center.Y + 6.0 * k,
+            if !pal.hc {
+                // Drop shadow under badge.
+                self.brush.SetColor(&rgba(0, 0, 0, 0.32 * opacity));
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: center.X,
+                            Y: center.Y + 6.0 * k,
+                        },
+                        radiusX: 35.0 * k,
+                        radiusY: 35.0 * k,
                     },
-                    radiusX: 35.0 * k,
-                    radiusY: 35.0 * k,
-                },
-                &self.brush,
-            );
-            // Outer halo r=42 rgba(255,255,255,0.08).
-            self.brush.SetColor(&rgba(255, 255, 255, 0.08 * opacity));
-            self.target.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: 42.0 * k,
-                    radiusY: 42.0 * k,
-                },
-                &self.brush,
-            );
-            // Inner circle r=32 #fafafa.
-            self.brush.SetColor(&rgba(250, 250, 250, opacity));
+                    &self.brush,
+                );
+                // Outer halo r=42 rgba(255,255,255,0.08).
+                self.brush.SetColor(&with_alpha(pal.burst_halo, opacity));
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: center,
+                        radiusX: 42.0 * k,
+                        radiusY: 42.0 * k,
+                    },
+                    &self.brush,
+                );
+            }
+            // Inner circle r=32.
+            self.brush.SetColor(&with_alpha(pal.burst_bg, opacity));
             self.target.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: center,
@@ -1899,12 +2235,25 @@ impl InstallerPainter {
                 },
                 &self.brush,
             );
-            // Crisp #09090b checkmark: M34 48.5 L43.5 58 L62.5 38.5 (stroke-width 5.5).
+            if pal.hc {
+                self.brush.SetColor(&with_alpha(pal.border, opacity));
+                self.target.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: center,
+                        radiusX: 32.0 * k,
+                        radiusY: 32.0 * k,
+                    },
+                    &self.brush,
+                    1.5,
+                    None,
+                );
+            }
+            // Crisp checkmark: M34 48.5 L43.5 58 L62.5 38.5 (stroke-width 5.5).
             let p = |vx: f32, vy: f32| Vector2 {
                 X: center.X + (vx - 48.0) * k,
                 Y: center.Y + (vy - 48.0) * k,
             };
-            self.brush.SetColor(&rgba(9, 9, 11, opacity));
+            self.brush.SetColor(&with_alpha(pal.burst_fg, opacity));
             self.target.DrawLine(
                 p(34.0, 48.5),
                 p(43.5, 58.0),
@@ -1922,16 +2271,19 @@ impl InstallerPainter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_primary_pill(
         &self,
         rect: RectF,
         label: &str,
         hovered: bool,
+        focused: bool,
         compact: bool,
         opacity: f32,
         rtl: bool,
+        pal: &InstallerPalette,
     ) {
-        let lift = if hovered { -1.0 } else { 0.0 };
+        let lift = if hovered && !pal.hc { -1.0 } else { 0.0 };
         let r = D2D_RECT_F {
             left: SHADOW_PAD + rect.l,
             top: SHADOW_PAD + rect.t + lift,
@@ -1939,60 +2291,115 @@ impl InstallerPainter {
             bottom: SHADOW_PAD + rect.b + lift,
         };
         let rad = (r.bottom - r.top) * 0.5;
-        // Soft white luminance glow under pill.
-        let glow_alpha = if hovered { 0.16 } else { 0.10 };
-        self.fill_rr(
-            D2D_RECT_F {
-                left: r.left - 3.0,
-                top: r.top + 3.0,
-                right: r.right + 3.0,
-                bottom: r.bottom + 6.0,
-            },
-            rad + 3.0,
-            rgba(255, 255, 255, glow_alpha * opacity),
-        );
-        self.fill_rr(
-            r,
-            rad,
+        if !pal.hc {
+            // Soft white luminance glow under pill.
+            let glow_alpha = if hovered { 0.16 } else { 0.10 };
+            self.fill_rr(
+                D2D_RECT_F {
+                    left: r.left - 3.0,
+                    top: r.top + 3.0,
+                    right: r.right + 3.0,
+                    bottom: r.bottom + 6.0,
+                },
+                rad + 3.0,
+                rgba(255, 255, 255, glow_alpha * opacity),
+            );
+        }
+        let (fill, fg) = if pal.hc {
             if hovered {
-                rgba(255, 255, 255, opacity)
+                (pal.primary_hover_bg, pal.card_bg)
             } else {
-                rgba(250, 250, 250, opacity)
-            },
-        );
+                (pal.primary_bg, pal.primary_fg)
+            }
+        } else if hovered {
+            (pal.primary_hover_bg, pal.primary_fg)
+        } else {
+            (pal.primary_bg, pal.primary_fg)
+        };
+        self.fill_rr(r, rad, with_alpha(fill, opacity));
+        if pal.hc {
+            self.stroke_rr(r, rad, with_alpha(pal.primary_border, opacity), 1.5);
+        }
+        if focused {
+            self.draw_focus_ring(r, rad, pal);
+        }
         let fmt = if compact {
             &self.cta_compact_fmt
         } else {
             &self.cta_primary_fmt
         };
-        self.draw_text_dir(label, fmt, r, rgba(9, 9, 11, opacity), rtl, false);
+        self.draw_text_dir(label, fmt, r, with_alpha(fg, opacity), rtl, false);
     }
 
-    fn draw_soft_pill(&self, rect: RectF, label: &str, hovered: bool, opacity: f32, rtl: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_soft_pill(
+        &self,
+        rect: RectF,
+        label: &str,
+        hovered: bool,
+        focused: bool,
+        opacity: f32,
+        rtl: bool,
+        pal: &InstallerPalette,
+    ) {
         let r = rect.d2d();
         let rad = (r.bottom - r.top) * 0.5;
         self.fill_rr(
             r,
             rad,
-            if hovered {
-                rgba(39, 39, 42, opacity)
-            } else {
-                rgba(28, 28, 31, opacity)
-            },
+            with_alpha(
+                if hovered {
+                    pal.soft_hover_bg
+                } else {
+                    pal.soft_bg
+                },
+                opacity,
+            ),
         );
         self.stroke_rr(
             r,
             rad,
-            rgba(255, 255, 255, if hovered { 0.32 } else { 0.20 } * opacity),
-            1.0,
+            with_alpha(
+                if hovered {
+                    pal.soft_hover_border
+                } else {
+                    pal.soft_border
+                },
+                opacity,
+            ),
+            if pal.hc { 1.5 } else { 1.0 },
         );
+        if focused {
+            self.draw_focus_ring(r, rad, pal);
+        }
         self.draw_text_dir(
             label,
             &self.cta_soft_fmt,
             r,
-            rgba(250, 250, 250, opacity),
+            with_alpha(
+                if hovered {
+                    pal.soft_hover_fg
+                } else {
+                    pal.soft_fg
+                },
+                opacity,
+            ),
             rtl,
             false,
+        );
+    }
+
+    fn draw_focus_ring(&self, r: D2D_RECT_F, rad: f32, pal: &InstallerPalette) {
+        self.stroke_rr(
+            D2D_RECT_F {
+                left: r.left - 2.5,
+                top: r.top - 2.5,
+                right: r.right + 2.5,
+                bottom: r.bottom + 2.5,
+            },
+            rad + 2.5,
+            pal.focus_ring,
+            2.0,
         );
     }
 
@@ -2029,7 +2436,7 @@ impl InstallerPainter {
         }
     }
 
-    fn draw_checkbox(&self, x: f32, y: f32, checked: bool, hovered: bool) {
+    fn draw_checkbox(&self, x: f32, y: f32, checked: bool, hovered: bool, pal: &InstallerPalette) {
         let r = D2D_RECT_F {
             left: SHADOW_PAD + x,
             top: SHADOW_PAD + y,
@@ -2037,10 +2444,13 @@ impl InstallerPainter {
             bottom: SHADOW_PAD + y + 16.0,
         };
         if checked {
-            self.fill_rr(r, 4.0, rgba(250, 250, 250, 1.0));
+            self.fill_rr(r, 4.0, pal.check_on_bg);
+            if pal.hc {
+                self.stroke_rr(r, 4.0, pal.border, 1.2);
+            }
             // SAFETY: Active BeginDraw..EndDraw context on UI thread.
             unsafe {
-                self.brush.SetColor(&rgba(9, 9, 11, 1.0));
+                self.brush.SetColor(&pal.check_on_fg);
                 self.target.DrawLine(
                     Vector2 {
                         X: r.left + 3.6,
@@ -2069,25 +2479,61 @@ impl InstallerPainter {
                 );
             }
         } else {
-            self.fill_rr(r, 4.0, rgba(17, 17, 19, 1.0));
+            self.fill_rr(r, 4.0, pal.check_off_bg);
             self.stroke_rr(
                 r,
                 4.0,
-                rgba(255, 255, 255, if hovered { 0.48 } else { 0.28 }),
-                1.2,
+                if hovered {
+                    pal.check_hover_border
+                } else {
+                    pal.check_border
+                },
+                1.3,
             );
         }
     }
 
-    fn draw_select_box(&self, rect: RectF, label: &str, hovered: bool, open: bool, rtl: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_select_box(
+        &self,
+        rect: RectF,
+        label: &str,
+        hovered: bool,
+        focused: bool,
+        open: bool,
+        rtl: bool,
+        pal: &InstallerPalette,
+    ) {
         let r = rect.d2d();
-        self.fill_rr(r, 9.0, rgba(17, 17, 19, 1.0));
+        let bg = if pal.hc && hovered {
+            pal.soft_hover_bg
+        } else {
+            pal.input_bg
+        };
+        let fg = if pal.hc && hovered {
+            pal.soft_hover_fg
+        } else {
+            pal.text_primary
+        };
+        let chev_col = if pal.hc && hovered {
+            pal.soft_hover_fg
+        } else {
+            pal.text_muted
+        };
+        self.fill_rr(r, 9.0, bg);
         self.stroke_rr(
             r,
             9.0,
-            rgba(255, 255, 255, if hovered || open { 0.42 } else { 0.22 }),
-            1.0,
+            if hovered || open {
+                pal.border_hover
+            } else {
+                pal.border
+            },
+            if pal.hc { 1.4 } else { 1.0 },
         );
+        if focused {
+            self.draw_focus_ring(r, 9.0, pal);
+        }
         let text_r = if rtl {
             D2D_RECT_F {
                 left: r.left + 26.0,
@@ -2103,45 +2549,35 @@ impl InstallerPainter {
                 bottom: r.bottom,
             }
         };
-        self.draw_text_dir(
-            label,
-            &self.input_fmt,
-            text_r,
-            rgba(250, 250, 250, 1.0),
-            rtl,
-            true,
-        );
+        self.draw_text_dir(label, &self.input_fmt, text_r, fg, rtl, true);
         let chev_x = if rtl { r.left + 14.0 } else { r.right - 14.0 };
-        self.draw_chevron(
-            chev_x,
-            (r.top + r.bottom) * 0.5,
-            open,
-            rgba(161, 161, 170, 1.0),
-        );
+        self.draw_chevron(chev_x, (r.top + r.bottom) * 0.5, open, chev_col);
     }
 
-    fn draw_lang_popup(&self, anchor: RectF, st: &UiState) {
+    fn draw_lang_popup(&self, anchor: RectF, st: &UiState, pal: &InstallerPalette) {
         let rtl = st.locale.is_rtl();
         let row_h = 28.0;
         let menu_h = 8.0 + LOCALES.len() as f32 * row_h;
         let menu_rect = RectF::new(anchor.l, anchor.b + 4.0, anchor.r - anchor.l, menu_h).d2d();
-        // Drop shadow + solid #141417 dropdown panel.
-        self.fill_rr(
-            D2D_RECT_F {
-                left: menu_rect.left - 2.0,
-                top: menu_rect.top + 3.0,
-                right: menu_rect.right + 2.0,
-                bottom: menu_rect.bottom + 6.0,
-            },
-            11.0,
-            rgba(0, 0, 0, 0.55),
-        );
-        self.fill_rr(menu_rect, 10.0, rgba(20, 20, 23, 1.0));
-        self.stroke_rr(menu_rect, 10.0, rgba(255, 255, 255, 0.22), 1.0);
+        if !pal.hc {
+            // Drop shadow + solid #141417 dropdown panel.
+            self.fill_rr(
+                D2D_RECT_F {
+                    left: menu_rect.left - 2.0,
+                    top: menu_rect.top + 3.0,
+                    right: menu_rect.right + 2.0,
+                    bottom: menu_rect.bottom + 6.0,
+                },
+                11.0,
+                rgba(0, 0, 0, 0.55),
+            );
+        }
+        self.fill_rr(menu_rect, 10.0, pal.popup_bg);
+        self.stroke_rr(menu_rect, 10.0, pal.border, if pal.hc { 1.5 } else { 1.0 });
         for (i, &loc) in LOCALES.iter().enumerate() {
             let row = lang_option_rect(anchor, i).d2d();
             let active = loc == st.locale;
-            let hovered = st.hover == Some(Hit::LangOption(i));
+            let hovered = st.hover == Some(Hit::LangOption(i)) || st.lang_focus_idx == i;
             if hovered || active {
                 self.fill_rr(
                     D2D_RECT_F {
@@ -2152,9 +2588,9 @@ impl InstallerPainter {
                     },
                     6.0,
                     if hovered {
-                        rgba(255, 255, 255, 0.14)
+                        pal.popup_item_hover
                     } else {
-                        rgba(255, 255, 255, 0.08)
+                        pal.popup_item_active
                     },
                 );
             }
@@ -2162,6 +2598,13 @@ impl InstallerPainter {
                 loc.compact_name()
             } else {
                 loc.display_name()
+            };
+            let fg = if pal.hc && (hovered || active) {
+                pal.text_on_hover
+            } else if active || hovered {
+                pal.text_primary
+            } else {
+                pal.text_body
             };
             self.draw_text_dir(
                 text,
@@ -2172,11 +2615,7 @@ impl InstallerPainter {
                     right: row.right - 10.0,
                     bottom: row.bottom,
                 },
-                if active {
-                    rgba(255, 255, 255, 1.0)
-                } else {
-                    rgba(228, 228, 231, 1.0)
-                },
+                fg,
                 rtl,
                 true,
             );
@@ -2206,665 +2645,765 @@ impl InstallerPainter {
             right: px_w,
             bottom: px_h,
         };
+        let pal = installer_palette(st.high_contrast);
         // SAFETY: mem_dc holds a valid 32-bit premultiplied BGRA DIBSection matching px_w x px_h.
         unsafe {
-            if self.target.BindDC(self.mem_dc, &local).is_err() {
-                return;
-            }
-            self.target.BeginDraw();
-            self.target.SetTransform(&Matrix3x2 {
-                M11: scale,
-                M22: scale,
-                ..Default::default()
-            });
-            self.target
-                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            self.target.Clear(Some(&D2D1_COLOR_F::default()));
-
-            // Outer multi-layer ambient drop shadow around the 640x420 rounded card.
-            let card_d2d = RectF::new(0.0, 0.0, CARD_W, CARD_H).d2d();
-            for (spread, dy, alpha) in [
-                (10.0_f32, 6.0_f32, 0.14_f32),
-                (7.0, 4.0, 0.18),
-                (4.0, 2.0, 0.22),
-                (1.5, 1.0, 0.24),
-            ] {
-                self.fill_rr(
-                    D2D_RECT_F {
-                        left: card_d2d.left - spread,
-                        top: card_d2d.top + dy - spread * 0.6,
-                        right: card_d2d.right + spread,
-                        bottom: card_d2d.bottom + dy + spread * 0.6,
-                    },
-                    CARD_RADIUS + spread * 0.55,
-                    rgba(0, 0, 0, alpha),
-                );
-            }
-
-            // Clip everything inside the 22px rounded card geometry!
-            let clip_geo = self
-                .factory
-                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                    rect: card_d2d,
-                    radiusX: CARD_RADIUS,
-                    radiusY: CARD_RADIUS,
-                });
-            let layer = self.target.CreateLayer(None).ok();
-            let clipped = if let (Ok(geo), Some(lay)) = (&clip_geo, &layer) {
-                let mut params = D2D1_LAYER_PARAMETERS {
-                    contentBounds: card_d2d,
-                    geometricMask: std::mem::ManuallyDrop::new(Some(geo.clone().into())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                };
-                self.target.PushLayer(&params, lay);
-                // Direct2D PushLayer borrows geometricMask without taking COM ownership; drop
-                // the extra cloned ManuallyDrop reference immediately while `clip_geo` stays live.
-                std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-                true
-            } else {
-                false
-            };
-
-            // Card background (#111113) + drifting monochrome SoftBackdropCanvas.
-            let card_bg = if st.high_contrast {
-                colorref_to_d2d(COLORREF(GetSysColor(COLOR_WINDOW)), 1.0)
-            } else {
-                rgba(17, 17, 19, 1.0)
-            };
-            self.fill_rr(card_d2d, CARD_RADIUS, card_bg);
-            if !st.high_contrast {
-                self.draw_soft_backdrop(t);
-            }
-
-            // 42px Frameless Titlebar.
-            let title_text = match st.mode {
-                Mode::Setup => s.setup_window_title,
-                Mode::Uninstall => s.uninstall_window_title,
-            };
-            let title_rect = RectF::new(20.0, 0.0, 360.0, TITLEBAR_H).mirror(rtl).d2d();
-            self.draw_text_dir(
-                title_text,
-                &self.titlebar_fmt,
-                title_rect,
-                rgba(161, 161, 170, 1.0),
-                rtl,
-                true,
-            );
-
-            // Uninstall-only compact language selector in titlebar.
-            if st.screen == Screen::Uninstall {
-                let lr = title_lang_rect(rtl);
-                self.draw_select_box(
-                    lr,
-                    st.locale.compact_name(),
-                    st.hover == Some(Hit::LangDropdown),
-                    st.lang_menu_open,
-                    rtl,
-                );
-            }
-
-            // Minimize & Close controls (Close hidden during Progress!).
-            let hide_close = st.screen == Screen::Progress;
-            let min_r = title_min_rect(rtl, hide_close).d2d();
-            let min_hover = st.hover == Some(Hit::Minimize);
-            if min_hover {
-                self.fill_rr(min_r, 6.0, rgba(255, 255, 255, 0.08));
-            }
-            self.brush.SetColor(&if min_hover {
-                rgba(250, 250, 250, 1.0)
-            } else {
-                rgba(161, 161, 170, 1.0)
-            });
-            let min_cx = (min_r.left + min_r.right) * 0.5;
-            let min_cy = (min_r.top + min_r.bottom) * 0.5;
-            self.target.DrawLine(
-                Vector2 {
-                    X: min_cx - 5.0,
-                    Y: min_cy,
-                },
-                Vector2 {
-                    X: min_cx + 5.0,
-                    Y: min_cy,
-                },
-                &self.brush,
-                1.4,
-                Some(&self.stroke_round),
-            );
-
-            if !hide_close {
-                let cls_r = title_close_rect(rtl).d2d();
-                let cls_hover = st.hover == Some(Hit::Close);
-                if cls_hover {
-                    self.fill_rr(cls_r, 6.0, rgba(220, 38, 38, 1.0));
+            for attempt in 0..2 {
+                if self.target.BindDC(self.mem_dc, &local).is_err() {
+                    return;
                 }
-                self.brush.SetColor(&if cls_hover {
-                    rgba(255, 255, 255, 1.0)
-                } else {
-                    rgba(161, 161, 170, 1.0)
+                self.target.BeginDraw();
+                self.target.SetTransform(&Matrix3x2 {
+                    M11: scale,
+                    M22: scale,
+                    ..Default::default()
                 });
-                let cx = (cls_r.left + cls_r.right) * 0.5;
-                let cy = (cls_r.top + cls_r.bottom) * 0.5;
-                self.target.DrawLine(
-                    Vector2 {
-                        X: cx - 5.0,
-                        Y: cy - 5.0,
-                    },
-                    Vector2 {
-                        X: cx + 5.0,
-                        Y: cy + 5.0,
-                    },
-                    &self.brush,
-                    1.4,
-                    Some(&self.stroke_round),
-                );
-                self.target.DrawLine(
-                    Vector2 {
-                        X: cx + 5.0,
-                        Y: cy - 5.0,
-                    },
-                    Vector2 {
-                        X: cx - 5.0,
-                        Y: cy + 5.0,
-                    },
-                    &self.brush,
-                    1.4,
-                    Some(&self.stroke_round),
-                );
-            }
+                self.target
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.target.Clear(Some(&D2D1_COLOR_F::default()));
 
-            // Active Screen Content.
-            match st.screen {
-                Screen::Welcome => {
-                    self.draw_app_logo(CARD_W * 0.5, 110.0 + fade_dy, 96.0, fade_alpha);
-                    // H1: strictly APP_NAME with ZERO version badge pill!
-                    self.draw_text_dir(
-                        APP_NAME,
-                        &self.h1_fmt,
-                        RectF::new(40.0, 168.0 + fade_dy, CARD_W - 80.0, 34.0).d2d(),
-                        rgba(250, 250, 250, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let desc = if let Some(ref old) = st.existing {
-                        s.welcome_upgrade_desc
-                            .replace("{old}", &old.version)
-                            .replace("{ver}", APP_VERSION)
-                    } else {
-                        s.welcome_install_desc.replace("{ver}", APP_VERSION)
-                    };
-                    self.draw_text_dir(
-                        &desc,
-                        &self.desc_fmt,
-                        RectF::new(85.0, 208.0 + fade_dy, 470.0, 44.0).d2d(),
-                        rgba(161, 161, 170, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let cta_label = if st.existing.is_some() {
-                        s.cta_update
-                    } else {
-                        s.cta_install
-                    };
-                    self.draw_primary_pill(
-                        welcome_cta_rect(),
-                        cta_label,
-                        st.hover == Some(Hit::PrimaryCta),
-                        false,
-                        fade_alpha,
-                        rtl,
-                    );
-                    let opt_r = welcome_options_rect();
-                    let opt_hover = st.hover == Some(Hit::OptionsToggle);
-                    if opt_hover {
-                        self.fill_rr(opt_r.d2d(), 8.0, rgba(255, 255, 255, 0.06));
-                    }
-                    let opt_color = if opt_hover {
-                        rgba(255, 255, 255, fade_alpha)
-                    } else {
-                        rgba(212, 212, 216, fade_alpha)
-                    };
-                    let text_off = if rtl { 8.0 } else { -8.0 };
-                    self.draw_text_dir(
-                        s.options_btn,
-                        &self.link_fmt,
-                        RectF::new(
-                            opt_r.l + text_off,
-                            opt_r.t,
-                            opt_r.r - opt_r.l,
-                            opt_r.b - opt_r.t,
-                        )
-                        .d2d(),
-                        opt_color,
-                        rtl,
-                        false,
-                    );
-                    let chev_x = if rtl {
-                        SHADOW_PAD + opt_r.l + 24.0
-                    } else {
-                        SHADOW_PAD + opt_r.r - 22.0
-                    };
-                    self.draw_chevron(
-                        chev_x,
-                        SHADOW_PAD + (opt_r.t + opt_r.b) * 0.5,
-                        true,
-                        opt_color,
-                    );
-
-                    self.draw_text_dir(
-                        s.footer_caption,
-                        &self.footer_fmt,
-                        RectF::new(32.0, 384.0, CARD_W - 64.0, 20.0).d2d(),
-                        rgba(161, 161, 170, fade_alpha),
-                        rtl,
-                        false,
-                    );
-
-                    // Sliding Options Sheet overlay (top: 42px, 340ms cubic-bezier slide).
-                    if st.options_anim > 0.002 {
-                        self.draw_options_sheet(st, rtl);
-                    }
-                }
-                Screen::Progress => {
-                    self.draw_app_logo(CARD_W * 0.5, 148.0 + fade_dy, 84.0, fade_alpha);
-                    let title = if st.progress_is_uninstall {
-                        s.uninstalling_title
-                    } else if st.existing.is_some() {
-                        s.updating_title
-                    } else {
-                        s.installing_title
-                    };
-                    self.draw_text_dir(
-                        title,
-                        &self.h3_fmt,
-                        RectF::new(40.0, 204.0 + fade_dy, CARD_W - 80.0, 28.0).d2d(),
-                        rgba(250, 250, 250, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let stage_text = match st.progress_stage {
-                        ProgressStage::Validate => s.stage_validate,
-                        ProgressStage::StopRunning => s.stage_stop,
-                        ProgressStage::CopyFiles => s.stage_copy,
-                        ProgressStage::Shortcuts => s.stage_shortcuts,
-                        ProgressStage::Finalize => s.stage_finalize,
-                        ProgressStage::RemoveShortcuts => s.stage_remove_shortcuts,
-                        ProgressStage::RemoveFiles => s.stage_remove_files,
-                    };
-                    self.draw_text_dir(
-                        stage_text,
-                        &self.check_fmt,
-                        RectF::new(36.0, 340.0, 480.0, 20.0).mirror(rtl).d2d(),
-                        rgba(161, 161, 170, 1.0),
-                        rtl,
-                        true,
-                    );
-                    let pct_str = format!("{}%", st.progress_pct.min(100));
-                    self.draw_text_end(
-                        &pct_str,
-                        &self.label_bold_fmt,
-                        RectF::new(520.0, 340.0, 84.0, 20.0).mirror(rtl).d2d(),
-                        rgba(228, 228, 231, 1.0),
-                        rtl,
-                    );
-                    // 7px rounded progress track (#27272a) + shimmer fill gradient.
-                    let track = RectF::new(36.0, 370.0, CARD_W - 72.0, 7.0).d2d();
-                    self.fill_rr(track, 3.5, rgba(39, 39, 42, 1.0));
-                    let fill_w = ((track.right - track.left)
-                        * (f32::from(st.progress_pct.min(100)) / 100.0))
-                        .max(12.0);
-                    let fill_r = if rtl {
-                        D2D_RECT_F {
-                            left: track.right - fill_w,
-                            top: track.top,
-                            right: track.right,
-                            bottom: track.bottom,
-                        }
-                    } else {
-                        D2D_RECT_F {
-                            left: track.left,
-                            top: track.top,
-                            right: track.left + fill_w,
-                            bottom: track.bottom,
-                        }
-                    };
-                    let phase = (t / 1.4).fract();
-                    let span = track.right - track.left;
-                    let start_x = track.left - span + phase * span * 2.0;
-                    let stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: rgba(212, 212, 216, 1.0),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 0.5,
-                            color: rgba(255, 255, 255, 1.0),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: rgba(212, 212, 216, 1.0),
-                        },
-                    ];
-                    if let Ok(coll) = self.target.CreateGradientStopCollection(
-                        &stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_WRAP,
-                    ) && let Ok(lin) = self.target.CreateLinearGradientBrush(
-                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: Vector2 {
-                                X: start_x,
-                                Y: fill_r.top,
+                // Outer multi-layer ambient drop shadow around the 640x420 rounded card.
+                let card_d2d = RectF::new(0.0, 0.0, CARD_W, CARD_H).d2d();
+                if !pal.hc {
+                    for (spread, dy, alpha) in [
+                        (10.0_f32, 6.0_f32, 0.14_f32),
+                        (7.0, 4.0, 0.18),
+                        (4.0, 2.0, 0.22),
+                        (1.5, 1.0, 0.24),
+                    ] {
+                        self.fill_rr(
+                            D2D_RECT_F {
+                                left: card_d2d.left - spread,
+                                top: card_d2d.top + dy - spread * 0.6,
+                                right: card_d2d.right + spread,
+                                bottom: card_d2d.bottom + dy + spread * 0.6,
                             },
-                            endPoint: Vector2 {
-                                X: start_x + span,
-                                Y: fill_r.top,
-                            },
-                        },
-                        None,
-                        &coll,
-                    ) {
-                        self.target.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: fill_r,
-                                radiusX: 3.5,
-                                radiusY: 3.5,
-                            },
-                            &lin,
+                            CARD_RADIUS + spread * 0.55,
+                            rgba(0, 0, 0, alpha),
                         );
-                    } else {
-                        self.fill_rr(fill_r, 3.5, rgba(250, 250, 250, 1.0));
                     }
                 }
-                Screen::Done => {
-                    self.draw_check_burst(CARD_W * 0.5, 130.0 + fade_dy, 88.0, fade_alpha);
-                    self.draw_text_dir(
-                        s.done_title,
-                        &self.h2_fmt,
-                        RectF::new(40.0, 188.0 + fade_dy, CARD_W - 80.0, 32.0).d2d(),
-                        rgba(250, 250, 250, fade_alpha),
+
+                // Clip everything inside the 22px rounded card geometry!
+                let clip_geo = self
+                    .factory
+                    .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                        rect: card_d2d,
+                        radiusX: CARD_RADIUS,
+                        radiusY: CARD_RADIUS,
+                    });
+                let layer = self.target.CreateLayer(None).ok();
+                let clipped = if let (Ok(geo), Some(lay)) = (&clip_geo, &layer) {
+                    let mut params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: card_d2d,
+                        geometricMask: std::mem::ManuallyDrop::new(Some(geo.clone().into())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    self.target.PushLayer(&params, lay);
+                    // Direct2D PushLayer borrows geometricMask without taking COM ownership; drop
+                    // the extra cloned ManuallyDrop reference immediately while `clip_geo` stays live.
+                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                    true
+                } else {
+                    false
+                };
+
+                // Card background + drifting monochrome SoftBackdropCanvas (disabled in HC).
+                self.fill_rr(card_d2d, CARD_RADIUS, pal.card_bg);
+                if !pal.hc {
+                    self.draw_soft_backdrop(t);
+                }
+
+                // 42px Frameless Titlebar.
+                let title_text = match st.mode {
+                    Mode::Setup => s.setup_window_title,
+                    Mode::Uninstall => s.uninstall_window_title,
+                };
+                let title_rect = RectF::new(20.0, 0.0, 360.0, TITLEBAR_H).mirror(rtl).d2d();
+                self.draw_text_dir(
+                    title_text,
+                    &self.titlebar_fmt,
+                    title_rect,
+                    pal.text_muted,
+                    rtl,
+                    true,
+                );
+
+                // Uninstall-only compact language selector in titlebar.
+                if st.screen == Screen::Uninstall {
+                    let lr = title_lang_rect(rtl);
+                    self.draw_select_box(
+                        lr,
+                        st.locale.compact_name(),
+                        st.hover == Some(Hit::LangDropdown),
+                        st.focused_hit == Some(Hit::LangDropdown),
+                        st.lang_menu_open,
                         rtl,
-                        false,
-                    );
-                    self.draw_text_dir(
-                        s.done_desc,
-                        &self.desc_fmt,
-                        RectF::new(85.0, 226.0 + fade_dy, 470.0, 48.0).d2d(),
-                        rgba(161, 161, 170, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    self.draw_soft_pill(
-                        done_secondary_rect(rtl),
-                        s.close_btn,
-                        st.hover == Some(Hit::SecondaryCta),
-                        fade_alpha,
-                        rtl,
-                    );
-                    self.draw_primary_pill(
-                        done_primary_rect(rtl),
-                        s.launch_btn,
-                        st.hover == Some(Hit::PrimaryCta),
-                        false,
-                        fade_alpha,
-                        rtl,
+                        &pal,
                     );
                 }
-                Screen::Uninstall => {
-                    self.draw_app_logo(CARD_W * 0.5, 92.0 + fade_dy, 72.0, fade_alpha);
-                    self.draw_text_dir(
-                        s.uninstall_title,
-                        &self.h2_fmt,
-                        RectF::new(40.0, 136.0 + fade_dy, CARD_W - 80.0, 30.0).d2d(),
-                        rgba(250, 250, 250, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let udesc = s.uninstall_desc.replace("{ver}", APP_VERSION);
-                    self.draw_text_dir(
-                        &udesc,
-                        &self.desc_fmt,
-                        RectF::new(72.0, 170.0 + fade_dy, 496.0, 42.0).d2d(),
-                        rgba(161, 161, 170, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    // .setup-inner-card (radius 14px, #1c1c1f, border rgba(255,255,255,0.12))
-                    let inner = uninstall_card_rect();
-                    let inner_hover = st.hover == Some(Hit::CheckDeleteData);
-                    self.fill_rr(
-                        inner.d2d(),
-                        14.0,
-                        if inner_hover {
-                            rgba(35, 35, 40, fade_alpha)
-                        } else {
-                            rgba(28, 28, 31, fade_alpha)
+
+                // Minimize & Close controls (Close hidden during Progress!).
+                let hide_close = st.screen == Screen::Progress;
+                let min_r = title_min_rect(rtl, hide_close).d2d();
+                let min_hover = st.hover == Some(Hit::Minimize);
+                let min_focus = st.focused_hit == Some(Hit::Minimize);
+                if min_hover {
+                    self.fill_rr(min_r, 6.0, pal.link_hover_bg);
+                }
+                if min_focus {
+                    self.draw_focus_ring(min_r, 6.0, &pal);
+                }
+                self.brush.SetColor(&if min_hover {
+                    pal.link_hover_fg
+                } else {
+                    pal.text_muted
+                });
+                let min_cx = (min_r.left + min_r.right) * 0.5;
+                let min_cy = (min_r.top + min_r.bottom) * 0.5;
+                self.target.DrawLine(
+                    Vector2 {
+                        X: min_cx - 5.0,
+                        Y: min_cy,
+                    },
+                    Vector2 {
+                        X: min_cx + 5.0,
+                        Y: min_cy,
+                    },
+                    &self.brush,
+                    1.4,
+                    Some(&self.stroke_round),
+                );
+
+                if !hide_close {
+                    let cls_r = title_close_rect(rtl).d2d();
+                    let cls_hover = st.hover == Some(Hit::Close);
+                    let cls_focus = st.focused_hit == Some(Hit::Close);
+                    if cls_hover {
+                        self.fill_rr(cls_r, 6.0, pal.close_hover_bg);
+                    }
+                    if cls_focus {
+                        self.draw_focus_ring(cls_r, 6.0, &pal);
+                    }
+                    self.brush.SetColor(&if cls_hover {
+                        pal.close_hover_fg
+                    } else {
+                        pal.text_muted
+                    });
+                    let cx = (cls_r.left + cls_r.right) * 0.5;
+                    let cy = (cls_r.top + cls_r.bottom) * 0.5;
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx - 5.0,
+                            Y: cy - 5.0,
                         },
-                    );
-                    self.stroke_rr(
-                        inner.d2d(),
-                        14.0,
-                        rgba(
-                            255,
-                            255,
-                            255,
-                            if inner_hover { 0.24 } else { 0.12 } * fade_alpha,
-                        ),
-                        1.0,
-                    );
-                    let cb_x = if rtl {
-                        inner.r - 14.0 - 16.0
-                    } else {
-                        inner.l + 14.0
-                    };
-                    self.draw_checkbox(cb_x, inner.t + 15.0, st.delete_user_data, inner_hover);
-                    let label_r = RectF::new(
-                        inner.l + 40.0,
-                        inner.t + 12.0,
-                        inner.r - inner.l - 54.0,
-                        22.0,
-                    )
-                    .mirror(rtl)
-                    .d2d();
-                    self.draw_text_dir(
-                        s.uninstall_data_label,
-                        &self.label_bold_fmt,
-                        label_r,
-                        rgba(250, 250, 250, fade_alpha),
-                        rtl,
-                        true,
-                    );
-                    let hint_r = RectF::new(
-                        inner.l + 40.0,
-                        inner.t + 38.0,
-                        inner.r - inner.l - 54.0,
-                        40.0,
-                    )
-                    .mirror(rtl)
-                    .d2d();
-                    self.draw_text_dir(
-                        s.uninstall_data_hint,
-                        &self.hint_fmt,
-                        hint_r,
-                        rgba(161, 161, 170, fade_alpha),
-                        rtl,
-                        true,
-                    );
-                    self.draw_soft_pill(
-                        uninstall_cancel_rect(rtl),
-                        s.cancel_btn,
-                        st.hover == Some(Hit::SecondaryCta),
-                        fade_alpha,
-                        rtl,
-                    );
-                    self.draw_primary_pill(
-                        uninstall_confirm_rect(rtl),
-                        s.uninstall_btn,
-                        st.hover == Some(Hit::PrimaryCta),
-                        false,
-                        fade_alpha,
-                        rtl,
-                    );
-                }
-                Screen::Uninstalled => {
-                    self.draw_check_burst(CARD_W * 0.5, 132.0 + fade_dy, 88.0, fade_alpha);
-                    self.draw_text_dir(
-                        s.uninstalled_title,
-                        &self.h2_fmt,
-                        RectF::new(40.0, 190.0 + fade_dy, CARD_W - 80.0, 32.0).d2d(),
-                        rgba(250, 250, 250, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let msg = if st.deleted_data_result {
-                        s.uninstalled_deleted_desc
-                    } else {
-                        s.uninstalled_kept_desc
-                    };
-                    self.draw_text_dir(
-                        msg,
-                        &self.desc_fmt,
-                        RectF::new(85.0, 228.0 + fade_dy, 470.0, 48.0).d2d(),
-                        rgba(161, 161, 170, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    self.draw_primary_pill(
-                        uninstalled_close_rect(),
-                        s.close_btn,
-                        st.hover == Some(Hit::PrimaryCta),
-                        false,
-                        fade_alpha,
-                        rtl,
-                    );
-                }
-                Screen::Failed => {
-                    let center = Vector2 {
-                        X: SHADOW_PAD + CARD_W * 0.5,
-                        Y: SHADOW_PAD + 104.0 + fade_dy,
-                    };
-                    self.brush.SetColor(&rgba(239, 68, 68, 0.20 * fade_alpha));
-                    self.target.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: center,
-                            radiusX: 30.0,
-                            radiusY: 30.0,
+                        Vector2 {
+                            X: cx + 5.0,
+                            Y: cy + 5.0,
                         },
                         &self.brush,
+                        1.4,
+                        Some(&self.stroke_round),
                     );
-                    self.brush.SetColor(&rgba(239, 68, 68, 0.45 * fade_alpha));
-                    self.target.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: center,
-                            radiusX: 29.5,
-                            radiusY: 29.5,
+                    self.target.DrawLine(
+                        Vector2 {
+                            X: cx + 5.0,
+                            Y: cy - 5.0,
+                        },
+                        Vector2 {
+                            X: cx - 5.0,
+                            Y: cy + 5.0,
                         },
                         &self.brush,
-                        1.2,
-                        None,
-                    );
-                    self.draw_text_dir(
-                        "!",
-                        &self.error_bang_fmt,
-                        RectF::new(CARD_W * 0.5 - 30.0, 74.0 + fade_dy, 60.0, 60.0).d2d(),
-                        rgba(248, 113, 113, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let ftitle = if st.error_is_uninstall {
-                        s.failed_uninstall_title
-                    } else {
-                        s.failed_install_title
-                    };
-                    self.draw_text_dir(
-                        ftitle,
-                        &self.h2_fmt,
-                        RectF::new(40.0, 148.0 + fade_dy, CARD_W - 80.0, 30.0).d2d(),
-                        rgba(250, 250, 250, fade_alpha),
-                        rtl,
-                        false,
-                    );
-                    let err_box = RectF::new(40.0, 190.0 + fade_dy, CARD_W - 80.0, 122.0).d2d();
-                    self.fill_rr(err_box, 12.0, rgba(28, 28, 31, fade_alpha));
-                    self.stroke_rr(err_box, 12.0, rgba(255, 255, 255, 0.12 * fade_alpha), 1.0);
-                    self.draw_text_dir(
-                        &st.error_message,
-                        &self.hint_fmt,
-                        D2D_RECT_F {
-                            left: err_box.left + 14.0,
-                            top: err_box.top + 12.0,
-                            right: err_box.right - 14.0,
-                            bottom: err_box.bottom - 12.0,
-                        },
-                        rgba(228, 228, 231, fade_alpha),
-                        rtl,
-                        true,
-                    );
-                    self.draw_soft_pill(
-                        failed_copy_rect(rtl),
-                        if st.error_copied {
-                            s.copied_btn
-                        } else {
-                            s.copy_details_btn
-                        },
-                        st.hover == Some(Hit::CopyError),
-                        fade_alpha,
-                        rtl,
-                    );
-                    self.draw_primary_pill(
-                        failed_close_rect(rtl),
-                        s.close_btn,
-                        st.hover == Some(Hit::PrimaryCta),
-                        false,
-                        fade_alpha,
-                        rtl,
+                        1.4,
+                        Some(&self.stroke_round),
                     );
                 }
-            }
 
-            // Open custom monochrome language dropdown menu (always topmost inside card).
-            if st.lang_menu_open
-                && let Some(anchor) = lang_dropdown_anchor(st)
-            {
-                self.draw_lang_popup(anchor, st);
-            }
+                // Active Screen Content.
+                match st.screen {
+                    Screen::Welcome => {
+                        self.draw_app_logo(CARD_W * 0.5, 110.0 + fade_dy, 96.0, fade_alpha, &pal);
+                        // H1: strictly APP_NAME with ZERO version badge pill!
+                        self.draw_text_dir(
+                            APP_NAME,
+                            &self.h1_fmt,
+                            RectF::new(40.0, 168.0 + fade_dy, CARD_W - 80.0, 34.0).d2d(),
+                            with_alpha(pal.text_primary, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let desc = if let Some(ref old) = st.existing {
+                            s.welcome_upgrade_desc
+                                .replace("{old}", &old.version)
+                                .replace("{ver}", APP_VERSION)
+                        } else {
+                            s.welcome_install_desc.replace("{ver}", APP_VERSION)
+                        };
+                        self.draw_text_dir(
+                            &desc,
+                            &self.desc_fmt,
+                            RectF::new(85.0, 208.0 + fade_dy, 470.0, 44.0).d2d(),
+                            with_alpha(pal.text_muted, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let cta_label = if st.existing.is_some() {
+                            s.cta_update
+                        } else {
+                            s.cta_install
+                        };
+                        self.draw_primary_pill(
+                            welcome_cta_rect(),
+                            cta_label,
+                            st.hover == Some(Hit::PrimaryCta),
+                            st.focused_hit == Some(Hit::PrimaryCta),
+                            false,
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                        let opt_r = welcome_options_rect();
+                        let opt_hover = st.hover == Some(Hit::OptionsToggle);
+                        let opt_focus = st.focused_hit == Some(Hit::OptionsToggle);
+                        if opt_hover {
+                            self.fill_rr(opt_r.d2d(), 8.0, pal.link_hover_bg);
+                        }
+                        if opt_focus {
+                            self.draw_focus_ring(opt_r.d2d(), 8.0, &pal);
+                        }
+                        let opt_color = with_alpha(
+                            if opt_hover {
+                                pal.link_hover_fg
+                            } else {
+                                pal.link_fg
+                            },
+                            fade_alpha,
+                        );
+                        let text_off = if rtl { 8.0 } else { -8.0 };
+                        self.draw_text_dir(
+                            s.options_btn,
+                            &self.link_fmt,
+                            RectF::new(
+                                opt_r.l + text_off,
+                                opt_r.t,
+                                opt_r.r - opt_r.l,
+                                opt_r.b - opt_r.t,
+                            )
+                            .d2d(),
+                            opt_color,
+                            rtl,
+                            false,
+                        );
+                        let chev_x = if rtl {
+                            SHADOW_PAD + opt_r.l + 24.0
+                        } else {
+                            SHADOW_PAD + opt_r.r - 22.0
+                        };
+                        self.draw_chevron(
+                            chev_x,
+                            SHADOW_PAD + (opt_r.t + opt_r.b) * 0.5,
+                            true,
+                            opt_color,
+                        );
 
-            if clipped {
-                self.target.PopLayer();
-            }
+                        self.draw_text_dir(
+                            s.footer_caption,
+                            &self.footer_fmt,
+                            RectF::new(32.0, 384.0, CARD_W - 64.0, 20.0).d2d(),
+                            with_alpha(pal.text_muted, fade_alpha),
+                            rtl,
+                            false,
+                        );
 
-            // Outer 1px crisp card rim: rgba(255, 255, 255, 0.12).
-            let rim_color = if st.high_contrast {
-                colorref_to_d2d(COLORREF(GetSysColor(COLOR_WINDOWTEXT)), 1.0)
-            } else {
-                rgba(255, 255, 255, 0.12)
-            };
-            self.stroke_rr(card_d2d, CARD_RADIUS, rim_color, 1.0);
-
-            if let Err(err) = self.target.EndDraw(None, None) {
-                if err.code() == D2DERR_RECREATE_TARGET {
-                    let props = D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-                    };
-                    if let Ok(target) = self.factory.CreateDCRenderTarget(&props)
-                        && let Ok(brush) =
-                            target.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
-                    {
-                        self.target = target;
-                        self.brush = brush;
+                        // Sliding Options Sheet overlay (top: 42px, 340ms cubic-bezier slide).
+                        if st.options_anim > 0.002 {
+                            self.draw_options_sheet(st, rtl, &pal);
+                        }
+                    }
+                    Screen::Progress => {
+                        self.draw_app_logo(CARD_W * 0.5, 148.0 + fade_dy, 84.0, fade_alpha, &pal);
+                        let title = if st.progress_is_uninstall {
+                            s.uninstalling_title
+                        } else if st.existing.is_some() {
+                            s.updating_title
+                        } else {
+                            s.installing_title
+                        };
+                        self.draw_text_dir(
+                            title,
+                            &self.h3_fmt,
+                            RectF::new(40.0, 204.0 + fade_dy, CARD_W - 80.0, 28.0).d2d(),
+                            with_alpha(pal.text_primary, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let stage_text = match st.progress_stage {
+                            ProgressStage::Validate => s.stage_validate,
+                            ProgressStage::StopRunning => s.stage_stop,
+                            ProgressStage::CopyFiles => s.stage_copy,
+                            ProgressStage::Shortcuts => s.stage_shortcuts,
+                            ProgressStage::Finalize => s.stage_finalize,
+                            ProgressStage::RemoveShortcuts => s.stage_remove_shortcuts,
+                            ProgressStage::RemoveFiles => s.stage_remove_files,
+                        };
+                        self.draw_text_dir(
+                            stage_text,
+                            &self.check_fmt,
+                            RectF::new(36.0, 340.0, 480.0, 20.0).mirror(rtl).d2d(),
+                            pal.text_muted,
+                            rtl,
+                            true,
+                        );
+                        let pct_str = format!("{}%", st.progress_pct.min(100));
+                        self.draw_text_end(
+                            &pct_str,
+                            &self.label_bold_fmt,
+                            RectF::new(520.0, 340.0, 84.0, 20.0).mirror(rtl).d2d(),
+                            pal.text_body,
+                            rtl,
+                        );
+                        // 7px rounded progress track + fill (solid COLOR_HIGHLIGHT in High Contrast).
+                        let track = RectF::new(36.0, 370.0, CARD_W - 72.0, 7.0).d2d();
+                        self.fill_rr(track, 3.5, pal.progress_track);
+                        if pal.hc {
+                            self.stroke_rr(track, 3.5, pal.border, 1.0);
+                        }
+                        let fill_w = ((track.right - track.left)
+                            * (f32::from(st.progress_pct.min(100)) / 100.0))
+                            .max(12.0);
+                        let fill_r = if rtl {
+                            D2D_RECT_F {
+                                left: track.right - fill_w,
+                                top: track.top,
+                                right: track.right,
+                                bottom: track.bottom,
+                            }
+                        } else {
+                            D2D_RECT_F {
+                                left: track.left,
+                                top: track.top,
+                                right: track.left + fill_w,
+                                bottom: track.bottom,
+                            }
+                        };
+                        if pal.hc {
+                            self.fill_rr(fill_r, 3.5, pal.progress_fill);
+                        } else {
+                            let phase = (t / 1.4).fract();
+                            let span = track.right - track.left;
+                            let start_x = track.left - span + phase * span * 2.0;
+                            let stops = [
+                                D2D1_GRADIENT_STOP {
+                                    position: 0.0,
+                                    color: rgba(212, 212, 216, 1.0),
+                                },
+                                D2D1_GRADIENT_STOP {
+                                    position: 0.5,
+                                    color: rgba(255, 255, 255, 1.0),
+                                },
+                                D2D1_GRADIENT_STOP {
+                                    position: 1.0,
+                                    color: rgba(212, 212, 216, 1.0),
+                                },
+                            ];
+                            if let Ok(coll) = self.target.CreateGradientStopCollection(
+                                &stops,
+                                D2D1_GAMMA_2_2,
+                                D2D1_EXTEND_MODE_WRAP,
+                            ) && let Ok(lin) = self.target.CreateLinearGradientBrush(
+                                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                    startPoint: Vector2 {
+                                        X: start_x,
+                                        Y: fill_r.top,
+                                    },
+                                    endPoint: Vector2 {
+                                        X: start_x + span,
+                                        Y: fill_r.top,
+                                    },
+                                },
+                                None,
+                                &coll,
+                            ) {
+                                self.target.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: fill_r,
+                                        radiusX: 3.5,
+                                        radiusY: 3.5,
+                                    },
+                                    &lin,
+                                );
+                            } else {
+                                self.fill_rr(fill_r, 3.5, pal.progress_fill);
+                            }
+                        }
+                    }
+                    Screen::Done => {
+                        self.draw_check_burst(
+                            CARD_W * 0.5,
+                            130.0 + fade_dy,
+                            88.0,
+                            fade_alpha,
+                            &pal,
+                        );
+                        self.draw_text_dir(
+                            s.done_title,
+                            &self.h2_fmt,
+                            RectF::new(40.0, 188.0 + fade_dy, CARD_W - 80.0, 32.0).d2d(),
+                            with_alpha(pal.text_primary, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        self.draw_text_dir(
+                            s.done_desc,
+                            &self.desc_fmt,
+                            RectF::new(85.0, 226.0 + fade_dy, 470.0, 48.0).d2d(),
+                            with_alpha(pal.text_muted, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        self.draw_soft_pill(
+                            done_secondary_rect(rtl),
+                            s.close_btn,
+                            st.hover == Some(Hit::SecondaryCta),
+                            st.focused_hit == Some(Hit::SecondaryCta),
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                        self.draw_primary_pill(
+                            done_primary_rect(rtl),
+                            s.launch_btn,
+                            st.hover == Some(Hit::PrimaryCta),
+                            st.focused_hit == Some(Hit::PrimaryCta),
+                            false,
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                    }
+                    Screen::Uninstall => {
+                        self.draw_app_logo(CARD_W * 0.5, 92.0 + fade_dy, 72.0, fade_alpha, &pal);
+                        self.draw_text_dir(
+                            s.uninstall_title,
+                            &self.h2_fmt,
+                            RectF::new(40.0, 136.0 + fade_dy, CARD_W - 80.0, 30.0).d2d(),
+                            with_alpha(pal.text_primary, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let udesc = s.uninstall_desc.replace("{ver}", APP_VERSION);
+                        self.draw_text_dir(
+                            &udesc,
+                            &self.desc_fmt,
+                            RectF::new(72.0, 170.0 + fade_dy, 496.0, 42.0).d2d(),
+                            with_alpha(pal.text_muted, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        // .setup-inner-card
+                        let inner = uninstall_card_rect();
+                        let inner_hover = st.hover == Some(Hit::CheckDeleteData);
+                        let inner_focus = st.focused_hit == Some(Hit::CheckDeleteData);
+                        self.fill_rr(
+                            inner.d2d(),
+                            14.0,
+                            with_alpha(
+                                if inner_hover {
+                                    pal.inner_card_hover_bg
+                                } else {
+                                    pal.inner_card_bg
+                                },
+                                fade_alpha,
+                            ),
+                        );
+                        self.stroke_rr(
+                            inner.d2d(),
+                            14.0,
+                            with_alpha(
+                                if pal.hc {
+                                    pal.border
+                                } else if inner_hover {
+                                    rgba(255, 255, 255, 0.24)
+                                } else {
+                                    rgba(255, 255, 255, 0.12)
+                                },
+                                fade_alpha,
+                            ),
+                            if pal.hc { 1.5 } else { 1.0 },
+                        );
+                        if inner_focus {
+                            self.draw_focus_ring(inner.d2d(), 14.0, &pal);
+                        }
+                        let cb_x = if rtl {
+                            inner.r - 14.0 - 16.0
+                        } else {
+                            inner.l + 14.0
+                        };
+                        self.draw_checkbox(
+                            cb_x,
+                            inner.t + 15.0,
+                            st.delete_user_data,
+                            inner_hover,
+                            &pal,
+                        );
+                        let label_r = RectF::new(
+                            inner.l + 40.0,
+                            inner.t + 12.0,
+                            inner.r - inner.l - 54.0,
+                            22.0,
+                        )
+                        .mirror(rtl)
+                        .d2d();
+                        self.draw_text_dir(
+                            s.uninstall_data_label,
+                            &self.label_bold_fmt,
+                            label_r,
+                            with_alpha(
+                                if pal.hc && inner_hover {
+                                    pal.text_on_hover
+                                } else {
+                                    pal.text_primary
+                                },
+                                fade_alpha,
+                            ),
+                            rtl,
+                            true,
+                        );
+                        let hint_r = RectF::new(
+                            inner.l + 40.0,
+                            inner.t + 38.0,
+                            inner.r - inner.l - 54.0,
+                            40.0,
+                        )
+                        .mirror(rtl)
+                        .d2d();
+                        self.draw_text_dir(
+                            s.uninstall_data_hint,
+                            &self.hint_fmt,
+                            hint_r,
+                            with_alpha(
+                                if pal.hc && inner_hover {
+                                    pal.text_on_hover
+                                } else {
+                                    pal.text_muted
+                                },
+                                fade_alpha,
+                            ),
+                            rtl,
+                            true,
+                        );
+                        self.draw_soft_pill(
+                            uninstall_cancel_rect(rtl),
+                            s.cancel_btn,
+                            st.hover == Some(Hit::SecondaryCta),
+                            st.focused_hit == Some(Hit::SecondaryCta),
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                        self.draw_primary_pill(
+                            uninstall_confirm_rect(rtl),
+                            s.uninstall_btn,
+                            st.hover == Some(Hit::PrimaryCta),
+                            st.focused_hit == Some(Hit::PrimaryCta),
+                            false,
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                    }
+                    Screen::Uninstalled => {
+                        self.draw_check_burst(
+                            CARD_W * 0.5,
+                            132.0 + fade_dy,
+                            88.0,
+                            fade_alpha,
+                            &pal,
+                        );
+                        self.draw_text_dir(
+                            s.uninstalled_title,
+                            &self.h2_fmt,
+                            RectF::new(40.0, 190.0 + fade_dy, CARD_W - 80.0, 32.0).d2d(),
+                            with_alpha(pal.text_primary, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let msg = if st.deleted_data_result {
+                            s.uninstalled_deleted_desc
+                        } else {
+                            s.uninstalled_kept_desc
+                        };
+                        self.draw_text_dir(
+                            msg,
+                            &self.desc_fmt,
+                            RectF::new(85.0, 228.0 + fade_dy, 470.0, 48.0).d2d(),
+                            with_alpha(pal.text_muted, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        self.draw_primary_pill(
+                            uninstalled_close_rect(),
+                            s.close_btn,
+                            st.hover == Some(Hit::PrimaryCta),
+                            st.focused_hit == Some(Hit::PrimaryCta),
+                            false,
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                    }
+                    Screen::Failed => {
+                        let center = Vector2 {
+                            X: SHADOW_PAD + CARD_W * 0.5,
+                            Y: SHADOW_PAD + 104.0 + fade_dy,
+                        };
+                        self.brush.SetColor(&with_alpha(pal.error_bg, fade_alpha));
+                        self.target.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: center,
+                                radiusX: 30.0,
+                                radiusY: 30.0,
+                            },
+                            &self.brush,
+                        );
+                        self.brush
+                            .SetColor(&with_alpha(pal.error_border, fade_alpha));
+                        self.target.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: center,
+                                radiusX: 29.5,
+                                radiusY: 29.5,
+                            },
+                            &self.brush,
+                            if pal.hc { 1.6 } else { 1.2 },
+                            None,
+                        );
+                        self.draw_text_dir(
+                            "!",
+                            &self.error_bang_fmt,
+                            RectF::new(CARD_W * 0.5 - 30.0, 74.0 + fade_dy, 60.0, 60.0).d2d(),
+                            with_alpha(pal.error_fg, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let ftitle = if st.error_is_uninstall {
+                            s.failed_uninstall_title
+                        } else {
+                            s.failed_install_title
+                        };
+                        self.draw_text_dir(
+                            ftitle,
+                            &self.h2_fmt,
+                            RectF::new(40.0, 148.0 + fade_dy, CARD_W - 80.0, 30.0).d2d(),
+                            with_alpha(pal.text_primary, fade_alpha),
+                            rtl,
+                            false,
+                        );
+                        let err_box = RectF::new(40.0, 190.0 + fade_dy, CARD_W - 80.0, 122.0).d2d();
+                        self.fill_rr(err_box, 12.0, with_alpha(pal.inner_card_bg, fade_alpha));
+                        self.stroke_rr(
+                            err_box,
+                            12.0,
+                            with_alpha(
+                                if pal.hc {
+                                    pal.border
+                                } else {
+                                    rgba(255, 255, 255, 0.12)
+                                },
+                                fade_alpha,
+                            ),
+                            if pal.hc { 1.5 } else { 1.0 },
+                        );
+                        self.draw_text_dir(
+                            &st.error_message,
+                            &self.hint_fmt,
+                            D2D_RECT_F {
+                                left: err_box.left + 14.0,
+                                top: err_box.top + 12.0,
+                                right: err_box.right - 14.0,
+                                bottom: err_box.bottom - 12.0,
+                            },
+                            with_alpha(pal.text_body, fade_alpha),
+                            rtl,
+                            true,
+                        );
+                        self.draw_soft_pill(
+                            failed_copy_rect(rtl),
+                            if st.error_copied {
+                                s.copied_btn
+                            } else {
+                                s.copy_details_btn
+                            },
+                            st.hover == Some(Hit::CopyError),
+                            st.focused_hit == Some(Hit::CopyError),
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
+                        self.draw_primary_pill(
+                            failed_close_rect(rtl),
+                            s.close_btn,
+                            st.hover == Some(Hit::PrimaryCta),
+                            st.focused_hit == Some(Hit::PrimaryCta),
+                            false,
+                            fade_alpha,
+                            rtl,
+                            &pal,
+                        );
                     }
                 }
-                return;
+
+                // Open custom monochrome language dropdown menu (always topmost inside card).
+                if st.lang_menu_open
+                    && let Some(anchor) = lang_dropdown_anchor(st)
+                {
+                    self.draw_lang_popup(anchor, st, &pal);
+                }
+
+                if clipped {
+                    self.target.PopLayer();
+                }
+
+                // Outer crisp card rim.
+                self.stroke_rr(
+                    card_d2d,
+                    CARD_RADIUS,
+                    pal.rim,
+                    if pal.hc { 1.6 } else { 1.0 },
+                );
+
+                if let Err(err) = self.target.EndDraw(None, None) {
+                    if err.code() == D2DERR_RECREATE_TARGET {
+                        let props = D2D1_RENDER_TARGET_PROPERTIES {
+                            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                        };
+                        if let Ok(target) = self.factory.CreateDCRenderTarget(&props)
+                            && let Ok(brush) =
+                                target.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)
+                        {
+                            self.target = target;
+                            self.brush = brush;
+                            if attempt == 0 {
+                                continue;
+                            }
+                        }
+                    }
+                    return;
+                }
+                break;
             }
 
             let size = SIZE { cx: px_w, cy: px_h };
@@ -2889,24 +3428,35 @@ impl InstallerPainter {
         }
     }
 
-    fn draw_options_sheet(&self, st: &UiState, rtl: bool) {
+    fn draw_options_sheet(&self, st: &UiState, rtl: bool, pal: &InstallerPalette) {
         let s = st.locale.strings();
         let sheet_y = TITLEBAR_H + (1.0 - st.options_anim) * CARD_H;
         let sheet_rect = RectF::new(0.0, sheet_y, CARD_W, CARD_H - TITLEBAR_H).d2d();
 
-        // Subtle upward drop shadow above the sliding sheet.
-        self.fill_rr(
-            D2D_RECT_F {
-                left: sheet_rect.left,
-                top: sheet_rect.top - 8.0,
-                right: sheet_rect.right,
-                bottom: sheet_rect.bottom,
-            },
+        if !pal.hc {
+            // Subtle upward drop shadow above the sliding sheet.
+            self.fill_rr(
+                D2D_RECT_F {
+                    left: sheet_rect.left,
+                    top: sheet_rect.top - 8.0,
+                    right: sheet_rect.right,
+                    bottom: sheet_rect.bottom,
+                },
+                CARD_RADIUS,
+                rgba(0, 0, 0, 0.42 * st.options_anim),
+            );
+        }
+        self.fill_rr(sheet_rect, CARD_RADIUS, pal.sheet_bg);
+        self.stroke_rr(
+            sheet_rect,
             CARD_RADIUS,
-            rgba(0, 0, 0, 0.42 * st.options_anim),
+            if pal.hc {
+                pal.border
+            } else {
+                rgba(255, 255, 255, 0.14)
+            },
+            if pal.hc { 1.5 } else { 1.0 },
         );
-        self.fill_rr(sheet_rect, CARD_RADIUS, rgba(28, 28, 31, 1.0));
-        self.stroke_rr(sheet_rect, CARD_RADIUS, rgba(255, 255, 255, 0.14), 1.0);
 
         // Header row: "Seçenekler" (17px/700) + "Gizle v".
         self.draw_text_dir(
@@ -2915,19 +3465,23 @@ impl InstallerPainter {
             RectF::new(24.0, sheet_y + 12.0, 260.0, 28.0)
                 .mirror(rtl)
                 .d2d(),
-            rgba(250, 250, 250, 1.0),
+            pal.text_primary,
             rtl,
             true,
         );
         let hide_r = options_hide_rect(rtl, sheet_y);
         let hide_hover = st.hover == Some(Hit::HideOptions);
+        let hide_focus = st.focused_hit == Some(Hit::HideOptions);
         if hide_hover {
-            self.fill_rr(hide_r.d2d(), 8.0, rgba(255, 255, 255, 0.06));
+            self.fill_rr(hide_r.d2d(), 8.0, pal.link_hover_bg);
+        }
+        if hide_focus {
+            self.draw_focus_ring(hide_r.d2d(), 8.0, pal);
         }
         let hide_col = if hide_hover {
-            rgba(255, 255, 255, 1.0)
+            pal.link_hover_fg
         } else {
-            rgba(212, 212, 216, 1.0)
+            pal.link_fg
         };
         let hide_off = if rtl { 8.0 } else { -8.0 };
         self.draw_text_dir(
@@ -2963,7 +3517,7 @@ impl InstallerPainter {
             RectF::new(24.0, sheet_y + 52.0, 260.0, 34.0)
                 .mirror(rtl)
                 .d2d(),
-            rgba(250, 250, 250, 1.0),
+            pal.text_primary,
             rtl,
             true,
         );
@@ -2971,8 +3525,10 @@ impl InstallerPainter {
             options_lang_rect(rtl, sheet_y),
             st.locale.display_name(),
             st.hover == Some(Hit::LangDropdown),
+            st.focused_hit == Some(Hit::LangDropdown),
             st.lang_menu_open,
             rtl,
+            pal,
         );
 
         // Row 2: Install folder vertical group (label + path input + "Değiştir...").
@@ -2982,28 +3538,23 @@ impl InstallerPainter {
             RectF::new(24.0, sheet_y + 94.0, CARD_W - 48.0, 18.0)
                 .mirror(rtl)
                 .d2d(),
-            rgba(161, 161, 170, 1.0),
+            pal.text_muted,
             rtl,
             true,
         );
         let path_r = options_path_rect(rtl, sheet_y).d2d();
-        self.fill_rr(path_r, 9.0, rgba(17, 17, 19, 1.0));
+        self.fill_rr(path_r, 9.0, pal.input_bg);
         self.stroke_rr(
             path_r,
             9.0,
-            rgba(
-                255,
-                255,
-                255,
-                if st.path_focused {
-                    0.55
-                } else if st.hover == Some(Hit::PathInput) {
-                    0.34
-                } else {
-                    0.22
-                },
-            ),
-            1.0,
+            if st.path_focused {
+                pal.focus_ring
+            } else if st.hover == Some(Hit::PathInput) {
+                pal.border_hover
+            } else {
+                pal.border
+            },
+            if st.path_focused || pal.hc { 1.5 } else { 1.0 },
         );
         let path_display = if st.path_focused {
             format!("{}|", st.install_dir)
@@ -3020,27 +3571,41 @@ impl InstallerPainter {
                 right: path_r.right - 10.0,
                 bottom: path_r.bottom,
             },
-            rgba(250, 250, 250, 1.0),
+            pal.text_primary,
             false,
             true,
         );
         let browse_r = options_browse_rect(rtl, sheet_y).d2d();
         let browse_hover = st.hover == Some(Hit::BrowseDir);
+        let browse_focus = st.focused_hit == Some(Hit::BrowseDir);
         self.fill_rr(
             browse_r,
             9.0,
-            if browse_hover {
+            if pal.hc {
+                if browse_hover {
+                    pal.soft_hover_bg
+                } else {
+                    pal.soft_bg
+                }
+            } else if browse_hover {
                 rgba(63, 63, 70, 1.0)
             } else {
                 rgba(39, 39, 42, 1.0)
             },
         );
-        self.stroke_rr(browse_r, 9.0, rgba(255, 255, 255, 0.22), 1.0);
+        self.stroke_rr(browse_r, 9.0, pal.border, if pal.hc { 1.4 } else { 1.0 });
+        if browse_focus {
+            self.draw_focus_ring(browse_r, 9.0, pal);
+        }
         self.draw_text_dir(
             s.browse_btn,
             &self.label_small_fmt,
             browse_r,
-            rgba(250, 250, 250, 1.0),
+            if pal.hc && browse_hover {
+                pal.soft_hover_fg
+            } else {
+                pal.text_primary
+            },
             rtl,
             false,
         );
@@ -3058,19 +3623,16 @@ impl InstallerPainter {
         for (i, (hit, checked, label)) in checks.into_iter().enumerate() {
             let row = options_check_rect(rtl, sheet_y, i);
             let hovered = st.hover == Some(hit);
+            let focused = st.focused_hit == Some(hit);
+            if focused {
+                self.draw_focus_ring(row.d2d(), 6.0, pal);
+            }
             let cb_x = if rtl { row.r - 16.0 } else { row.l };
-            self.draw_checkbox(cb_x, row.t + 4.0, checked, hovered);
+            self.draw_checkbox(cb_x, row.t + 4.0, checked, hovered, pal);
             let lbl_r = RectF::new(24.0 + 26.0, row.t, CARD_W - 48.0 - 26.0, 24.0)
                 .mirror(rtl)
                 .d2d();
-            self.draw_text_dir(
-                label,
-                &self.check_fmt,
-                lbl_r,
-                rgba(228, 228, 231, 1.0),
-                rtl,
-                true,
-            );
+            self.draw_text_dir(label, &self.check_fmt, lbl_r, pal.text_body, rtl, true);
         }
 
         // Row 4: Hint line.
@@ -3080,7 +3642,7 @@ impl InstallerPainter {
             RectF::new(24.0, sheet_y + 252.0, CARD_W - 48.0, 32.0)
                 .mirror(rtl)
                 .d2d(),
-            rgba(161, 161, 170, 1.0),
+            pal.text_muted,
             rtl,
             true,
         );
@@ -3089,7 +3651,7 @@ impl InstallerPainter {
         let div_y = SHADOW_PAD + sheet_y + 308.0;
         // SAFETY: Active BeginDraw..EndDraw context on UI thread.
         unsafe {
-            self.brush.SetColor(&rgba(255, 255, 255, 0.08));
+            self.brush.SetColor(&pal.divider);
             self.target.DrawLine(
                 Vector2 {
                     X: SHADOW_PAD + 24.0,
@@ -3113,7 +3675,7 @@ impl InstallerPainter {
             RectF::new(24.0, sheet_y + 320.0, CARD_W - 48.0 - 170.0, 40.0)
                 .mirror(rtl)
                 .d2d(),
-            rgba(161, 161, 170, 1.0),
+            pal.text_muted,
             rtl,
             true,
         );
@@ -3126,9 +3688,11 @@ impl InstallerPainter {
             options_cta_rect(rtl, sheet_y),
             cta_label,
             st.hover == Some(Hit::OptionsInstallCta),
+            st.focused_hit == Some(Hit::OptionsInstallCta),
             true,
             1.0,
             rtl,
+            pal,
         );
     }
 }
@@ -3314,7 +3878,109 @@ mod tests {
             validate_install_dir(std::path::Path::new(r"C:\Users\..\Temp\App"), Locale::En)
                 .is_err()
         );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"C:\Users\.\Temp\App"), Locale::En).is_err()
+        );
+        assert!(
+            validate_install_dir(
+                std::path::Path::new(r"C:\Windows.\System32.\App"),
+                Locale::Tr
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"C:\Users\Public\App."), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"C:\Users\Public \App"), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"C:\Users\Public\CON\App"), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(
+                std::path::Path::new(r"C:\Users\Public\NUL.txt\App"),
+                Locale::En
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_dir(
+                std::path::Path::new(r"C:\Users\Public\COM1\App"),
+                Locale::En
+            )
+            .is_err()
+        );
+        assert!(
+            validate_install_dir(std::path::Path::new(r"C:\Users\Public\App:ads"), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_install_dir(
+                std::path::Path::new(r"C:\Users\Public\App<bad>"),
+                Locale::En
+            )
+            .is_err()
+        );
         assert!(validate_install_dir(&default_install_dir(), Locale::Tr).is_ok());
+    }
+
+    #[test]
+    fn installer_focus_cycle_covers_controls_forward_and_backward() {
+        let mut st = UiState::new(Mode::Setup, None);
+        st.reduced_motion = true;
+        assert_eq!(st.focused_hit, None);
+        advance_installer_focus(&mut st, false);
+        assert_eq!(st.focused_hit, Some(Hit::PrimaryCta));
+        advance_installer_focus(&mut st, false);
+        assert_eq!(st.focused_hit, Some(Hit::OptionsToggle));
+        advance_installer_focus(&mut st, true);
+        assert_eq!(st.focused_hit, Some(Hit::PrimaryCta));
+
+        st.set_options_open(true);
+        assert_eq!(st.focused_hit, None);
+        advance_installer_focus(&mut st, false);
+        assert_eq!(st.focused_hit, Some(Hit::HideOptions));
+        advance_installer_focus(&mut st, false);
+        assert_eq!(st.focused_hit, Some(Hit::LangDropdown));
+        advance_installer_focus(&mut st, false);
+        assert_eq!(st.focused_hit, Some(Hit::PathInput));
+        assert!(st.path_focused);
+        advance_installer_focus(&mut st, false);
+        assert_eq!(st.focused_hit, Some(Hit::BrowseDir));
+        assert!(!st.path_focused);
+    }
+
+    #[test]
+    fn self_cleanup_cmd_deletes_exe_and_folder_with_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "Vellium Context Actions Cleanup Test ({})",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp cleanup dir");
+        let exe = dir.join(ops::EXE_NAME);
+        std::fs::write(&exe, b"test-exe-placeholder").expect("write placeholder exe");
+        assert!(
+            validate_install_dir(&dir, Locale::En).is_ok(),
+            "temp dir must pass validator: {}",
+            dir.display()
+        );
+        ops::schedule_self_cleanup(&dir);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline && dir.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        let exe_gone = !exe.exists();
+        let dir_gone = !dir.exists();
+        if !dir_gone {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(exe_gone, "self-cleanup failed to delete executable");
+        assert!(dir_gone, "self-cleanup failed to remove install directory");
     }
 
     #[test]

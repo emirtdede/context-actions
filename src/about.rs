@@ -615,7 +615,6 @@ pub(super) fn open(owner: HWND) {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
             dpi = dpi.max(96);
         }
-        let scale = dpi as f32 / 96.0;
         let mut mon_info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -630,8 +629,15 @@ pub(super) fn open(owner: HWND) {
                 bottom: 1080,
             }
         };
-        let max_client_h = ((work.bottom - work.top - 72) as f32 / scale).clamp(420.0, LOGICAL_H);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let mut chrome = RECT::default();
+        let _ = AdjustWindowRectExForDpi(&mut chrome, style, false, WINDOW_EX_STYLE(0), dpi);
+        let chrome_w = (chrome.right - chrome.left).max(0);
+        let chrome_h = (chrome.bottom - chrome.top).max(0);
+        let avail_client_w = (work.right - work.left - chrome_w - 16).max(360) as f32;
+        let avail_client_h = (work.bottom - work.top - chrome_h - 16).max(320) as f32;
+        let scale = (dpi as f32 / 96.0).min(avail_client_w / LOGICAL_W).max(0.5);
+        let max_client_h = (avail_client_h / scale).clamp(360.0, LOGICAL_H);
         let mut frame = RECT {
             left: 0,
             top: 0,
@@ -1020,10 +1026,14 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut client = RECT::default();
+                let mut recreated = false;
                 if GetClientRect(hwnd, &mut client).is_ok() {
-                    paint(dc, client);
+                    recreated = paint(dc, client);
                 }
                 let _ = EndPaint(hwnd, &ps);
+                if recreated {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -1276,23 +1286,67 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xffff) as u32;
-                let bounds = &*(lp.0 as *const RECT);
+                let suggested = &*(lp.0 as *const RECT);
+                let monitor = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+                let mut mon_info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+                let mut chrome = RECT::default();
+                let _ = AdjustWindowRectExForDpi(
+                    &mut chrome,
+                    style,
+                    false,
+                    WINDOW_EX_STYLE(0),
+                    dpi.max(96),
+                );
+                let chrome_w = (chrome.right - chrome.left).max(0);
+                let chrome_h = (chrome.bottom - chrome.top).max(0);
+                let (avail_w, avail_h, work_l, work_t, work_r, work_b) =
+                    if GetMonitorInfoW(monitor, &mut mon_info).as_bool() {
+                        let w = mon_info.rcWork;
+                        (
+                            (w.right - w.left - chrome_w - 16).max(360) as f32,
+                            (w.bottom - w.top - chrome_h - 16).max(320) as f32,
+                            w.left,
+                            w.top,
+                            w.right,
+                            w.bottom,
+                        )
+                    } else {
+                        (
+                            (suggested.right - suggested.left - chrome_w).max(360) as f32,
+                            (suggested.bottom - suggested.top - chrome_h).max(320) as f32,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right,
+                            suggested.bottom,
+                        )
+                    };
+                let scale = (dpi.max(96) as f32 / 96.0)
+                    .min(avail_w / LOGICAL_W)
+                    .max(0.5);
+                let client_h = (avail_h / scale).clamp(360.0, LOGICAL_H);
+                let win_w = (LOGICAL_W * scale).round() as i32 + chrome_w;
+                let win_h = (client_h * scale).round() as i32 + chrome_h;
+                let x = suggested.left.clamp(work_l, (work_r - win_w).max(work_l));
+                let y = suggested.top.clamp(work_t, (work_b - win_h).max(work_t));
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    bounds.left,
-                    bounds.top,
-                    bounds.right - bounds.left,
-                    bounds.bottom - bounds.top,
+                    x,
+                    y,
+                    win_w,
+                    win_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                let scale = dpi.max(96) as f32 / 96.0;
                 STATE.with(|s| {
                     let mut st = s.borrow_mut();
-                    st.scale = scale;
-                    st.viewport_h = ((client.bottom - client.top) as f32 / scale).max(320.0);
+                    st.scale = ((client.right - client.left) as f32 / LOGICAL_W).max(0.5);
+                    st.viewport_h = ((client.bottom - client.top) as f32 / st.scale).max(320.0);
                     st.scroll = clamp_scroll(st.scroll, st.viewport_h);
                 });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1322,8 +1376,15 @@ struct Palette {
     muted: D2D1_COLOR_F,
     subtle: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
+    hover_text: D2D1_COLOR_F,
+    hover_muted: D2D1_COLOR_F,
+    hover_icon: D2D1_COLOR_F,
     badge_bg: D2D1_COLOR_F,
     badge_border: D2D1_COLOR_F,
+    badge_text: D2D1_COLOR_F,
+    badge_hover_bg: D2D1_COLOR_F,
+    badge_hover_border: D2D1_COLOR_F,
+    badge_hover_text: D2D1_COLOR_F,
     copied_bg: D2D1_COLOR_F,
     copied_border: D2D1_COLOR_F,
     copied_text: D2D1_COLOR_F,
@@ -1349,14 +1410,21 @@ fn current_palette() -> Palette {
                 tile_hover: hi,
                 inset: win,
                 border: txt,
-                border_hover: hi,
+                border_hover: txt,
                 divider: txt,
                 text: txt,
                 muted,
                 subtle: muted,
                 accent: hi,
+                hover_text: hitxt,
+                hover_muted: hitxt,
+                hover_icon: hitxt,
                 badge_bg: win,
                 badge_border: txt,
+                badge_text: txt,
+                badge_hover_bg: win,
+                badge_hover_border: hitxt,
+                badge_hover_text: txt,
                 copied_bg: hi,
                 copied_border: txt,
                 copied_text: hitxt,
@@ -1380,8 +1448,15 @@ fn current_palette() -> Palette {
         muted: rgba(162, 168, 182, 1.0),
         subtle: rgba(122, 128, 144, 1.0),
         accent: rgba(76, 194, 255, 1.0),
+        hover_text: rgba(245, 245, 247, 1.0),
+        hover_muted: rgba(162, 168, 182, 1.0),
+        hover_icon: rgba(76, 194, 255, 1.0),
         badge_bg: rgba(24, 26, 36, 1.0),
         badge_border: rgba(46, 50, 66, 1.0),
+        badge_text: rgba(76, 194, 255, 1.0),
+        badge_hover_bg: rgba(24, 26, 36, 1.0),
+        badge_hover_border: rgba(46, 50, 66, 1.0),
+        badge_hover_text: rgba(76, 194, 255, 1.0),
         copied_bg: rgba(20, 74, 48, 0.55),
         copied_border: rgba(72, 212, 142, 0.72),
         copied_text: rgba(122, 245, 180, 1.0),
@@ -1955,7 +2030,7 @@ impl AboutPainter {
         let (fill, border, text_color) = if copied {
             (p.copied_bg, p.copied_border, p.copied_text)
         } else if hovered {
-            (p.tile_hover, p.border_hover, p.text)
+            (p.tile_hover, p.border_hover, p.hover_text)
         } else {
             (p.inset, p.border, p.muted)
         };
@@ -1970,11 +2045,11 @@ impl AboutPainter {
         self.text(label, &self.center_small_fmt, bounds, text_color);
     }
 
-    fn paint(&mut self, dc: HDC, client: RECT) {
+    fn paint(&mut self, dc: HDC, client: RECT) -> bool {
         let width = client.right - client.left;
         let height = client.bottom - client.top;
         if !self.ensure_buffer(width, height) {
-            return;
+            return false;
         }
         let local = RECT {
             left: 0,
@@ -1984,7 +2059,8 @@ impl AboutPainter {
         };
         let (scale, scroll, hover, dragging, copied_key, viewport_h) = STATE.with(|s| {
             let mut st = s.borrow_mut();
-            let scale = st.scale.max(0.5);
+            let scale = (width as f32 / LOGICAL_W).max(0.5);
+            st.scale = scale;
             st.viewport_h = (height as f32 / scale).max(320.0);
             st.scroll = clamp_scroll(st.scroll, st.viewport_h);
             (
@@ -2003,7 +2079,7 @@ impl AboutPainter {
         // SAFETY: mem_dc holds a valid 32-bit DIBSection of at least width x height pixels.
         unsafe {
             if self.target.BindDC(self.mem_dc, &local).is_err() {
-                return;
+                return false;
             }
             self.target.BeginDraw();
             self.target.SetTransform(&windows_numerics::Matrix3x2 {
@@ -2290,7 +2366,11 @@ impl AboutPainter {
                 if cb_hover { p.tile_hover } else { p.inset },
                 if cb_hover { p.border_hover } else { p.border },
             );
-            self.draw_info_icon(cb.left + 18.0, cb.top + 19.0, p.accent);
+            self.draw_info_icon(
+                cb.left + 18.0,
+                cb.top + 19.0,
+                if cb_hover { p.hover_icon } else { p.accent },
+            );
             self.text(
                 if tr {
                     "Microsoft Store ve Yasal Yetkili Kaynak"
@@ -2299,7 +2379,7 @@ impl AboutPainter {
                 },
                 &self.small_bold_fmt,
                 d2d_rect(cb.left + 30.0, cb.top + 9.0, cb.right - 10.0, cb.top + 28.0),
-                p.text,
+                if cb_hover { p.hover_text } else { p.text },
             );
             self.text(
                 if tr {
@@ -2314,7 +2394,7 @@ impl AboutPainter {
                     cb.right - 10.0,
                     cb.bottom - 8.0,
                 ),
-                if cb_hover { p.text } else { p.accent },
+                if cb_hover { p.hover_text } else { p.accent },
             );
 
             // Section 2: Official Corporate Contact Addresses (6 @vellium.dev)
@@ -2347,7 +2427,11 @@ impl AboutPainter {
                         p.border
                     },
                 );
-                let email_color = if email_hovered { p.text } else { p.accent };
+                let email_color = if email_hovered {
+                    p.hover_text
+                } else {
+                    p.accent
+                };
                 self.draw_mail_icon(card.left + 12.0, card.top + 14.0, email_color);
                 self.text(
                     item.email,
@@ -2376,7 +2460,11 @@ impl AboutPainter {
                         card.right - 12.0,
                         card.bottom - 8.0,
                     ),
-                    p.muted,
+                    if email_hovered {
+                        p.hover_muted
+                    } else {
+                        p.muted
+                    },
                 );
             }
 
@@ -2409,12 +2497,12 @@ impl AboutPainter {
                     if tr { item.tr_label } else { item.en_label },
                     &self.body_fmt,
                     d2d_rect(card.left + 13.0, card.top, card.right - 28.0, card.bottom),
-                    p.text,
+                    if hovered { p.hover_text } else { p.text },
                 );
                 self.draw_external_icon(
                     card.right - 16.0,
                     (card.top + card.bottom) * 0.5,
-                    if hovered { p.accent } else { p.subtle },
+                    if hovered { p.hover_icon } else { p.subtle },
                 );
             }
 
@@ -2447,12 +2535,12 @@ impl AboutPainter {
                     item.label,
                     &self.small_bold_fmt,
                     d2d_rect(card.left + 10.0, card.top, card.right - 22.0, card.bottom),
-                    p.text,
+                    if hovered { p.hover_text } else { p.text },
                 );
                 self.draw_external_icon(
                     card.right - 13.0,
                     (card.top + card.bottom) * 0.5,
-                    if hovered { p.accent } else { p.subtle },
+                    if hovered { p.hover_icon } else { p.subtle },
                 );
             }
 
@@ -2499,12 +2587,12 @@ impl AboutPainter {
                     if tr { item.tr_label } else { item.en_label },
                     &self.small_fmt,
                     d2d_rect(row.left + 10.0, row.top, row.right - 26.0, row.bottom),
-                    if hovered { p.text } else { p.muted },
+                    if hovered { p.hover_text } else { p.muted },
                 );
                 self.draw_external_icon(
                     row.right - 14.0,
                     (row.top + row.bottom) * 0.5,
-                    if hovered { p.accent } else { p.subtle },
+                    if hovered { p.hover_icon } else { p.subtle },
                 );
             }
 
@@ -2558,7 +2646,7 @@ impl AboutPainter {
                         card.right - 11.0,
                         card.top + 26.0,
                     ),
-                    p.text,
+                    if hovered { p.hover_text } else { p.text },
                 );
                 // Version left + license badge pill right on row 2.
                 let badge_w = if lic.license.len() > 8 { 92.0 } else { 40.0 };
@@ -2568,8 +2656,30 @@ impl AboutPainter {
                     card.right - 10.0,
                     card.top + 45.0,
                 );
-                self.round_box(badge_rect, 5.0, p.badge_bg, p.badge_border);
-                self.text(lic.license, &self.badge_fmt, badge_rect, p.accent);
+                self.round_box(
+                    badge_rect,
+                    5.0,
+                    if hovered {
+                        p.badge_hover_bg
+                    } else {
+                        p.badge_bg
+                    },
+                    if hovered {
+                        p.badge_hover_border
+                    } else {
+                        p.badge_border
+                    },
+                );
+                self.text(
+                    lic.license,
+                    &self.badge_fmt,
+                    badge_rect,
+                    if hovered {
+                        p.badge_hover_text
+                    } else {
+                        p.badge_text
+                    },
+                );
                 self.text(
                     lic.version,
                     &self.mono_fmt,
@@ -2579,7 +2689,7 @@ impl AboutPainter {
                         badge_rect.left - 6.0,
                         card.top + 45.0,
                     ),
-                    p.muted,
+                    if hovered { p.hover_muted } else { p.muted },
                 );
                 self.text(
                     lic.author,
@@ -2590,7 +2700,7 @@ impl AboutPainter {
                         card.right - 11.0,
                         card.bottom - 6.0,
                     ),
-                    p.subtle,
+                    if hovered { p.hover_muted } else { p.subtle },
                 );
             }
 
@@ -2649,9 +2759,10 @@ impl AboutPainter {
                     {
                         self.target = target;
                         self.brush = brush;
+                        return true;
                     }
                 }
-                return;
+                return false;
             }
             let _ = BitBlt(
                 dc,
@@ -2664,20 +2775,23 @@ impl AboutPainter {
                 0,
                 SRCCOPY,
             );
+            false
         }
     }
 }
 
-fn paint(dc: HDC, client: RECT) {
+fn paint(dc: HDC, client: RECT) -> bool {
     PAINTER.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
             *guard = AboutPainter::new().ok();
         }
         if let Some(painter) = guard.as_mut() {
-            painter.paint(dc, client);
+            painter.paint(dc, client)
+        } else {
+            false
         }
-    });
+    })
 }
 
 #[derive(Clone, Copy)]

@@ -19,7 +19,7 @@ use windows::{
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
                 TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_MENU,
-                VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP,
+                VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -49,6 +49,14 @@ enum Hit {
     Track,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusTarget {
+    SelectAll,
+    ResetOrder,
+    List(usize),
+    Done,
+}
+
 #[derive(Default)]
 struct State {
     owner: HWND,
@@ -56,7 +64,8 @@ struct State {
     scroll: f32,
     hover: Option<Hit>,
     pressed: Option<Hit>,
-    focused_row: Option<usize>,
+    focus: Option<FocusTarget>,
+    last_row: usize,
     dragging: bool,
     drag_offset_y: f32,
     on_change_msg: u32,
@@ -98,17 +107,7 @@ pub(super) fn open(owner: HWND, notify_msg: u32) {
         };
         RegisterClassExW(&definition);
         let dpi = GetDpiForWindow(owner).max(96);
-        let scale = dpi as f32 / 96.0;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut frame = RECT {
-            left: 0,
-            top: 0,
-            right: (LOGICAL_W as f32 * scale).round() as i32,
-            bottom: (LOGICAL_H as f32 * scale).round() as i32,
-        };
-        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi);
-        let win_w = frame.right - frame.left;
-        let win_h = frame.bottom - frame.top;
         let mut owner_rc = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rc);
         let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
@@ -126,6 +125,25 @@ pub(super) fn open(owner: HWND, notify_msg: u32) {
                 bottom: 1080,
             }
         };
+        let mut chrome = RECT::default();
+        let _ = AdjustWindowRectExForDpi(&mut chrome, style, false, WINDOW_EX_STYLE(0), dpi);
+        let chrome_w = (chrome.right - chrome.left).max(0);
+        let chrome_h = (chrome.bottom - chrome.top).max(0);
+        let avail_w = (work.right - work.left - chrome_w - 16).max(240) as f32;
+        let avail_h = (work.bottom - work.top - chrome_h - 16).max(240) as f32;
+        let scale = (dpi as f32 / 96.0)
+            .min(avail_w / LOGICAL_W as f32)
+            .min(avail_h / LOGICAL_H as f32)
+            .max(0.5);
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: (LOGICAL_W as f32 * scale).round() as i32,
+            bottom: (LOGICAL_H as f32 * scale).round() as i32,
+        };
+        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, WINDOW_EX_STYLE(0), dpi);
+        let win_w = frame.right - frame.left;
+        let win_h = frame.bottom - frame.top;
         let x = (owner_rc.left + ((owner_rc.right - owner_rc.left - win_w) / 2))
             .clamp(work.left, (work.right - win_w).max(work.left));
         let y = (owner_rc.top + ((owner_rc.bottom - owner_rc.top - win_h) / 2))
@@ -142,7 +160,8 @@ pub(super) fn open(owner: HWND, notify_msg: u32) {
             st.scroll = 0.0;
             st.hover = None;
             st.pressed = None;
-            st.focused_row = None;
+            st.focus = None;
+            st.last_row = 0;
             st.dragging = false;
             st.on_change_msg = notify_msg;
         });
@@ -393,12 +412,15 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut bounds = RECT::default();
+                let mut recreated = false;
                 if GetClientRect(hwnd, &mut bounds).is_ok() {
-                    let scale = (GetDpiForWindow(hwnd).max(96) as f32 / 96.0).max(0.5);
-                    let (scroll, hover, pressed, focused_row, dragging) = STATE.with(|s| {
+                    let scale = ((bounds.right - bounds.left) as f32 / LOGICAL_W as f32)
+                        .min((bounds.bottom - bounds.top) as f32 / LOGICAL_H as f32)
+                        .max(0.5);
+                    let (scroll, hover, pressed, focus, dragging) = STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         st.scale = scale;
-                        (st.scroll, st.hover, st.pressed, st.focused_row, st.dragging)
+                        (st.scroll, st.hover, st.pressed, st.focus, st.dragging)
                     });
                     PAINTER.with(|slot| {
                         let mut slot = slot.borrow_mut();
@@ -406,20 +428,15 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             *slot = DialogPainter::new().ok();
                         }
                         if let Some(painter) = slot.as_mut() {
-                            painter.paint(
-                                dc,
-                                bounds,
-                                scale,
-                                scroll,
-                                hover,
-                                pressed,
-                                focused_row,
-                                dragging,
-                            );
+                            recreated = painter
+                                .paint(dc, bounds, scale, scroll, hover, pressed, focus, dragging);
                         }
                     });
                 }
                 let _ = EndPaint(hwnd, &ps);
+                if recreated {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -627,24 +644,69 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     VK_ESCAPE => {
                         let _ = DestroyWindow(hwnd);
                     }
+                    VK_TAB => {
+                        let backward = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                        let can_reset = !menu::is_default_transform_order();
+                        STATE.with(|s| {
+                            let mut st = s.borrow_mut();
+                            let row = st.last_row.min(menu::TRANSFORM_COUNT - 1);
+                            let mut order = Vec::with_capacity(4);
+                            order.push(FocusTarget::SelectAll);
+                            if can_reset {
+                                order.push(FocusTarget::ResetOrder);
+                            }
+                            order.push(FocusTarget::List(row));
+                            order.push(FocusTarget::Done);
+                            let cur_idx = st.focus.and_then(|f| match f {
+                                FocusTarget::List(_) => {
+                                    order.iter().position(|t| matches!(t, FocusTarget::List(_)))
+                                }
+                                other => order.iter().position(|&t| t == other),
+                            });
+                            let next_idx = match cur_idx {
+                                Some(idx) if backward => {
+                                    if idx == 0 {
+                                        order.len() - 1
+                                    } else {
+                                        idx - 1
+                                    }
+                                }
+                                Some(idx) => (idx + 1) % order.len(),
+                                None if backward => order.len() - 1,
+                                None => 0,
+                            };
+                            let next_focus = order[next_idx];
+                            st.focus = Some(next_focus);
+                            if let FocusTarget::List(r) = next_focus {
+                                st.scroll = ensure_row_visible(st.scroll, r);
+                            }
+                        });
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     VK_DOWN => {
                         let mut reordered = false;
                         STATE.with(|s| {
                             let mut st = s.borrow_mut();
-                            let cur = st.focused_row.unwrap_or(0);
+                            let cur_row = match st.focus {
+                                Some(FocusTarget::List(r)) => Some(r),
+                                _ => None,
+                            };
+                            let cur = cur_row.unwrap_or(st.last_row);
                             if alt_down {
                                 if let Some(next) = menu::move_transform(cur, 1) {
-                                    st.focused_row = Some(next);
+                                    st.focus = Some(FocusTarget::List(next));
+                                    st.last_row = next;
                                     st.scroll = ensure_row_visible(st.scroll, next);
                                     reordered = true;
                                 }
                             } else {
-                                let next = if st.focused_row.is_none() {
-                                    0
+                                let next = if cur_row.is_none() {
+                                    cur.min(menu::TRANSFORM_COUNT - 1)
                                 } else {
                                     (cur + 1).min(menu::TRANSFORM_COUNT - 1)
                                 };
-                                st.focused_row = Some(next);
+                                st.focus = Some(FocusTarget::List(next));
+                                st.last_row = next;
                                 st.scroll = ensure_row_visible(st.scroll, next);
                             }
                         });
@@ -657,16 +719,21 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         let mut reordered = false;
                         STATE.with(|s| {
                             let mut st = s.borrow_mut();
-                            let cur = st.focused_row.unwrap_or(0);
+                            let cur = match st.focus {
+                                Some(FocusTarget::List(r)) => r,
+                                _ => st.last_row,
+                            };
                             if alt_down {
                                 if let Some(next) = menu::move_transform(cur, -1) {
-                                    st.focused_row = Some(next);
+                                    st.focus = Some(FocusTarget::List(next));
+                                    st.last_row = next;
                                     st.scroll = ensure_row_visible(st.scroll, next);
                                     reordered = true;
                                 }
                             } else {
                                 let next = cur.saturating_sub(1);
-                                st.focused_row = Some(next);
+                                st.focus = Some(FocusTarget::List(next));
+                                st.last_row = next;
                                 st.scroll = ensure_row_visible(st.scroll, next);
                             }
                         });
@@ -676,21 +743,50 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     VK_SPACE | VK_RETURN => {
-                        let pos = STATE.with(|s| s.borrow().focused_row);
-                        if let Some(pos) = pos {
-                            let order = menu::transform_order();
-                            if let Some(&idx) = order.get(pos)
-                                && menu::toggle_transform(usize::from(idx))
-                            {
+                        let target = STATE.with(|s| s.borrow().focus);
+                        match target {
+                            Some(FocusTarget::SelectAll) => {
+                                if menu::all_transforms_selected() {
+                                    menu::clear_all_transforms();
+                                } else {
+                                    menu::select_all_transforms();
+                                }
                                 notify_owner();
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
+                            Some(FocusTarget::ResetOrder) => {
+                                if !menu::is_default_transform_order() {
+                                    menu::reset_transform_order();
+                                    STATE.with(|s| {
+                                        s.borrow_mut().focus = Some(FocusTarget::SelectAll)
+                                    });
+                                    notify_owner();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                }
+                            }
+                            Some(FocusTarget::Done) => {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            Some(FocusTarget::List(pos)) => {
+                                let order = menu::transform_order();
+                                if let Some(&idx) = order.get(pos)
+                                    && menu::toggle_transform(usize::from(idx))
+                                {
+                                    notify_owner();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                }
+                            }
+                            None if key == VK_RETURN => {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            None => {}
                         }
                     }
                     VK_HOME => {
                         STATE.with(|s| {
                             let mut st = s.borrow_mut();
-                            st.focused_row = Some(0);
+                            st.focus = Some(FocusTarget::List(0));
+                            st.last_row = 0;
                             st.scroll = 0.0;
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -698,7 +794,9 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     VK_END => {
                         STATE.with(|s| {
                             let mut st = s.borrow_mut();
-                            st.focused_row = Some(menu::TRANSFORM_COUNT - 1);
+                            let last = menu::TRANSFORM_COUNT - 1;
+                            st.focus = Some(FocusTarget::List(last));
+                            st.last_row = last;
                             st.scroll = max_scroll();
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -707,10 +805,14 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         let dir = if key == VK_NEXT { 6_isize } else { -6_isize };
                         STATE.with(|s| {
                             let mut st = s.borrow_mut();
-                            let cur = st.focused_row.unwrap_or(0) as isize;
+                            let cur = match st.focus {
+                                Some(FocusTarget::List(r)) => r as isize,
+                                _ => st.last_row as isize,
+                            };
                             let next =
                                 (cur + dir).clamp(0, (menu::TRANSFORM_COUNT - 1) as isize) as usize;
-                            st.focused_row = Some(next);
+                            st.focus = Some(FocusTarget::List(next));
+                            st.last_row = next;
                             st.scroll = ensure_row_visible(st.scroll, next);
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -726,17 +828,61 @@ extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xffff) as u32;
-                let bounds = &*(lp.0 as *const RECT);
+                let suggested = &*(lp.0 as *const RECT);
+                let monitor = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+                let mut mon_info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+                let mut chrome = RECT::default();
+                let _ = AdjustWindowRectExForDpi(
+                    &mut chrome,
+                    style,
+                    false,
+                    WINDOW_EX_STYLE(0),
+                    dpi.max(96),
+                );
+                let chrome_w = (chrome.right - chrome.left).max(0);
+                let chrome_h = (chrome.bottom - chrome.top).max(0);
+                let (avail_w, avail_h, work_l, work_t, work_r, work_b) =
+                    if GetMonitorInfoW(monitor, &mut mon_info).as_bool() {
+                        let w = mon_info.rcWork;
+                        (
+                            (w.right - w.left - chrome_w - 16).max(240) as f32,
+                            (w.bottom - w.top - chrome_h - 16).max(240) as f32,
+                            w.left,
+                            w.top,
+                            w.right,
+                            w.bottom,
+                        )
+                    } else {
+                        (
+                            (suggested.right - suggested.left - chrome_w).max(240) as f32,
+                            (suggested.bottom - suggested.top - chrome_h).max(240) as f32,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right,
+                            suggested.bottom,
+                        )
+                    };
+                let scale = (dpi.max(96) as f32 / 96.0)
+                    .min(avail_w / LOGICAL_W as f32)
+                    .min(avail_h / LOGICAL_H as f32)
+                    .max(0.5);
+                let win_w = (LOGICAL_W as f32 * scale).round() as i32 + chrome_w;
+                let win_h = (LOGICAL_H as f32 * scale).round() as i32 + chrome_h;
+                let x = suggested.left.clamp(work_l, (work_r - win_w).max(work_l));
+                let y = suggested.top.clamp(work_t, (work_b - win_h).max(work_t));
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    bounds.left,
-                    bounds.top,
-                    bounds.right - bounds.left,
-                    bounds.bottom - bounds.top,
+                    x,
+                    y,
+                    win_w,
+                    win_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                let scale = dpi.max(96) as f32 / 96.0;
                 STATE.with(|s| s.borrow_mut().scale = scale);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -934,14 +1080,18 @@ impl DialogPainter {
         scroll: f32,
         hover: Option<Hit>,
         pressed: Option<Hit>,
-        focused_row: Option<usize>,
+        focus: Option<FocusTarget>,
         dragging: bool,
-    ) {
+    ) -> bool {
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
         if !self.ensure_buffer(width, height) {
-            return;
+            return false;
         }
+        let focused_row = match focus {
+            Some(FocusTarget::List(r)) => Some(r),
+            _ => None,
+        };
         let local = RECT {
             left: 0,
             top: 0,
@@ -974,7 +1124,7 @@ impl DialogPainter {
             };
             let card_border = if hc { text_main } else { rgba(34, 34, 42, 1.0) };
             if self.target.BindDC(self.mem_dc, &local).is_err() {
-                return;
+                return false;
             }
             self.target.BeginDraw();
             self.target.SetTransform(&Matrix3x2 {
@@ -1017,6 +1167,7 @@ impl DialogPainter {
                 },
                 hover == Some(Hit::SelectAll),
                 pressed == Some(Hit::SelectAll),
+                focus == Some(FocusTarget::SelectAll),
                 true,
                 hc,
             );
@@ -1029,6 +1180,7 @@ impl DialogPainter {
                 },
                 hover == Some(Hit::ResetOrder),
                 pressed == Some(Hit::ResetOrder),
+                focus == Some(FocusTarget::ResetOrder),
                 can_reset,
                 hc,
             );
@@ -1195,6 +1347,7 @@ impl DialogPainter {
                 if tr { "Tamam" } else { "Done" },
                 hover == Some(Hit::Done),
                 pressed == Some(Hit::Done),
+                focus == Some(FocusTarget::Done),
                 true,
                 hc,
             );
@@ -1219,8 +1372,9 @@ impl DialogPainter {
                 {
                     self.target = target;
                     self.brush = brush;
+                    return true;
                 }
-                return;
+                return false;
             }
             let _ = BitBlt(
                 dc,
@@ -1233,6 +1387,7 @@ impl DialogPainter {
                 0,
                 SRCCOPY,
             );
+            false
         }
     }
 
@@ -1272,27 +1427,29 @@ impl DialogPainter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_pill_button(
         &self,
         r: D2D_RECT_F,
         text: &str,
         hovered: bool,
         pressed: bool,
+        focused: bool,
         enabled: bool,
         hc: bool,
     ) {
         // SAFETY: Called only inside BeginDraw..EndDraw.
         unsafe {
+            let accent = from_colorref(COLORREF(GetSysColor(COLOR_HIGHLIGHT)));
             let (fill, border, ink) = if hc {
                 let win = from_colorref(COLORREF(GetSysColor(COLOR_WINDOW)));
                 let txt = from_colorref(COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
                 let dis = from_colorref(COLORREF(GetSysColor(COLOR_GRAYTEXT)));
-                let hi = from_colorref(COLORREF(GetSysColor(COLOR_HIGHLIGHT)));
                 let hitxt = from_colorref(COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT)));
                 if !enabled {
                     (win, dis, dis)
-                } else if hovered || pressed {
-                    (hi, txt, hitxt)
+                } else if hovered || pressed || focused {
+                    (accent, txt, hitxt)
                 } else {
                     (win, txt, txt)
                 }
@@ -1308,6 +1465,8 @@ impl DialogPainter {
                 };
                 let border = if !enabled {
                     rgba(28, 28, 36, 1.0)
+                } else if focused {
+                    accent
                 } else if hovered || pressed {
                     rgba(66, 66, 80, 1.0)
                 } else {
@@ -1321,6 +1480,23 @@ impl DialogPainter {
                 (fill, border, ink)
             };
             self.fill_round(r, 8.0, fill, border);
+            if focused && enabled {
+                self.brush.SetColor(&if hc {
+                    from_colorref(COLORREF(GetSysColor(COLOR_WINDOWTEXT)))
+                } else {
+                    accent
+                });
+                self.target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0),
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    &self.brush,
+                    1.8,
+                    None,
+                );
+            }
             self.draw_text(text, &self.center_fmt, r, ink);
         }
     }

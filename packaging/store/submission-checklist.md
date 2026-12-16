@@ -8,9 +8,9 @@
 - **Architecture:** `x64` (`arm64` also supported via `scripts/package-msix.ps1 -Architecture arm64` on an ARM64 runner)
 - **Supported Runtime Locales:** `en-US`, `tr-TR`
 - **Store Signing:** Microsoft Store signs the uploaded MSIX automatically during certification; no third-party code-signing certificate is required for Store submission.
-- **Store Policy 10.8.2 Compliance:** When running inside the MSIX package (`AppxManifest.xml` present alongside `Context Actions.exe`), external donation links (`GitHub Sponsors`) are automatically hidden in the About dialog.
+- **Store Policy 10.8.2 Compliance:** When running with MSIX package identity (`GetCurrentPackageFullName` succeeds), external donation links (`GitHub Sponsors`) are automatically hidden in the About dialog.
 
-## 2. Restricted Capability Justification (`runFullTrust` - 437 chars, <= 500 limit)
+## 2. Restricted Capability Justification (`runFullTrust` - 497 chars, <= 500 limit)
 > Context Actions is a floating desktop productivity utility that displays quick text actions (Copy, Cut, Paste, Delete, local text transforms, and user-initiated browser Search/Translate) when the user selects text in other Windows desktop apps. It requires runFullTrust to listen to Windows UI Automation selection events, register a global hotkey (Ctrl+Alt+Space), observe pointer clicks outside the floating bar, and send verified edit actions. No background network requests or telemetry occur.
 
 ## 3. Notes for Certification (Reviewers)
@@ -26,8 +26,8 @@
 Run from an **elevated Administrator PowerShell** before Partner Center upload:
 ```powershell
 & "C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe" test `
-  -appxpackagepath "C:\Users\emir\Desktop\Context Actions Native\dist\ContextActions_1.0.0.0_x64.msix" `
-  -reportoutputpath "C:\Users\emir\Desktop\Context Actions Native\dist\wack-report.xml"
+  -appxpackagepath ".\dist\ContextActions_1.0.0.0_x64.msix" `
+  -reportoutputpath ".\dist\wack-report.xml"
 ```
 *(Note: WACK requires interactive elevation and a locally trusted test certificate if testing unsigned MSIX locally; Partner Center signs automatically on upload.)*
 

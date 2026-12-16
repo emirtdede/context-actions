@@ -102,7 +102,7 @@ The application is strictly local-first and offline by default. It contains no e
 
 <div align="center">
 
-![Rust](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-000000?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.88%2B%20(Edition%202024)-000000?style=flat-square&logo=rust&logoColor=white)
 ![windows-rs](https://img.shields.io/badge/windows--rs-0.62.2-000000?style=flat-square&logo=windows&logoColor=white)
 ![Direct3D 11](https://img.shields.io/badge/Graphics-Direct3D%2011%20%2B%20Direct2D%20%2B%20DirectWrite-000000?style=flat-square)
 ![UI Automation](https://img.shields.io/badge/Accessibility-Windows%20UI%20Automation-000000?style=flat-square)
@@ -167,7 +167,7 @@ Context Actions Native/
 │       ├── i18n.rs                 # 7-locale Setup/Uninstall copy including Arabic/Persian RTL
 │       ├── mod.rs                  # 640x420 frameless monochrome Setup/Uninstall UI
 │       └── ops.rs                  # Atomic install, upgrade rollback, shortcuts, and uninstall registry
-├── build.rs                        # Embeds PE icon resource and version metadata on Windows
+├── build.rs                        # Embeds PE icon resource on Windows
 ├── Cargo.toml                      # Locked Rust 2024 crate manifest
 ├── Cargo.lock                      # Exact dependency lockfile
 ├── deny.toml                       # License, advisory, and source policy
@@ -198,7 +198,7 @@ flowchart TD
     SET <--> REG["HKCU Per-User Registry Preferences"]
 ```
 
-**Security model.** Every UI Automation read executes inside a bounded COM worker thread and holds selected text only transiently in memory. No network client exists in the binary; Search and Translate pass the selected query to the default system browser exclusively when the user clicks those buttons. Distribution channel detection (`is_msix_packaged`) inspects the executable's own sibling `AppxManifest.xml` locally so Microsoft Store builds adhere to Store policy without any external runtime calls.
+**Security model.** Every UI Automation read executes inside a bounded COM worker thread and holds selected text only transiently in memory. No network client exists in the binary; Search and Translate pass the selected query to the default system browser exclusively when the user clicks those buttons. Distribution channel detection (`is_msix_packaged`) queries Windows package identity via `GetCurrentPackageFullName` locally so Microsoft Store builds adhere to Store policy without any external runtime calls.
 
 ---
 
@@ -219,7 +219,7 @@ flowchart TD
 
 ### Prerequisites (Building from Source)
 - Windows 11 (`x64` or `arm64`)
-- Stable Rust MSVC toolchain (`1.85+`, Edition `2024`)
+- Stable Rust MSVC toolchain (`1.88+`, Edition `2024`)
 - Optional for MSIX packaging: Windows 10/11 SDK (`makeappx.exe`, `makepri.exe`)
 
 ### Build & Run Locally
@@ -320,7 +320,7 @@ Uygulama varsayılan olarak %100 yerel ve çevrimdışı çalışır. Gömülü 
 - **Anlık geri bildirim:** Kopyala tıklandığında menü kapanmadan kısa süreli `Kopyalandı` onayı görünür.
 
 ### <img src="assets/icons/palette.svg" width="20" height="20" align="absmiddle" alt="" /> Altı Yüzey Teması, Beş Boyut ve Canlı Önizleme
-- **Altı yüzen tema:** **Windows Cam**, **Yumuşak Cam (Mica)**, **Buzlu Cam (Acrylic)**, **AMOLED Siyah**, **Saf Beyaz** ve **Koyu Gri**.
+- **Altı yüzen tema:** **Windows Cam**, **Mat Cam (Mika)**, **Buzlu Cam (Akrilik)**, **AMOLED Siyah**, **Saf Beyaz** ve **Koyu Gri**.
 - **Beş boyut ve üç görünüm kipi:** **Çok küçük** ile **Çok büyük** arasında beş boyut; **İkon ve yazı**, **Yalnızca ikon** veya **Yalnızca yazı** seçenekleri.
 - **Canlı önizlemeli AMOLED Ayarlar:** Görünür işlemleri, düzeni ve cam yüzeyleri beş farklı örnek arka plan üzerinde canlı önizleyin; tüm tercihler otomatik kaydedilir.
 - **Çift dil ve erişilebilirlik:** Windows arayüz dilini izleyen veya elle seçilebilen tam Türkçe (`tr-TR`) ve İngilizce (`en-US`) desteği ile Windows Yüksek Karşıtlık uyumu.

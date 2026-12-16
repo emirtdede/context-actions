@@ -196,8 +196,15 @@ impl WorkerQueue {
                 allow_caret,
             } => {
                 // Coalesce noisy selection bursts to the freshest event so the final selection
-                // is never dropped and edit commands are never starved.
-                state.latest_selection = Some((source, at, allow_caret));
+                // is never dropped, while preserving allow_caret for the same foreground window
+                // so a trailing EVENT_OBJECT_TEXTSELECTIONCHANGED never cancels double-click/hotkey.
+                let merged_allow = match state.latest_selection {
+                    Some((prev_source, _, prev_allow)) if prev_source == source => {
+                        prev_allow || allow_caret
+                    }
+                    _ => allow_caret,
+                };
+                state.latest_selection = Some((source, at, merged_allow));
             }
             cmd => {
                 if state.commands.len() >= 16 {
@@ -240,6 +247,19 @@ impl WorkerQueue {
     }
 }
 
+const DEFER_THEME: u32 = 1 << 0;
+const DEFER_DISPLAY: u32 = 1 << 1;
+const DEFER_REFRESH: u32 = 1 << 2;
+const DEFER_DISMISS: u32 = 1 << 3;
+const DEFER_TRAY_ICON: u32 = 1 << 4;
+
+#[derive(Default)]
+struct DeferredMessages {
+    flags: u32,
+    tool_menu: Option<usize>,
+    panel_choice: Option<(usize, isize)>,
+}
+
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static REQUESTS: OnceLock<Arc<WorkerQueue>> = OnceLock::new();
 // Outer Option distinguishes "already consumed by an earlier REFRESH" (None)
@@ -249,6 +269,96 @@ thread_local! {
     static CLICK_START: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
     static LAST_CLICK: std::cell::Cell<Option<Click>> = const { std::cell::Cell::new(None) };
     static ACTIVE: std::cell::RefCell<Surface> = const { std::cell::RefCell::new(Surface::new()) };
+    static DEFERRED: std::cell::RefCell<DeferredMessages> =
+        std::cell::RefCell::new(DeferredMessages::default());
+}
+
+fn defer_flag(flag: u32) {
+    DEFERRED.with(|slot| slot.borrow_mut().flags |= flag);
+}
+
+fn drain_deferred(hwnd: HWND) {
+    for _ in 0..8 {
+        // SAFETY: Check window liveness before draining deferred UI work.
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            DEFERRED.with(|slot| *slot.borrow_mut() = DeferredMessages::default());
+            return;
+        }
+        let pending = DEFERRED.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        if pending.flags == 0 && pending.tool_menu.is_none() && pending.panel_choice.is_none() {
+            return;
+        }
+        if (pending.flags & DEFER_TRAY_ICON) != 0 {
+            menu::refresh_tray_icon(hwnd);
+        }
+        if (pending.flags & DEFER_DISPLAY) != 0 {
+            ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    toolbar.reset_graphics(hwnd);
+                } else {
+                    defer_flag(DEFER_DISPLAY);
+                }
+            });
+        } else if (pending.flags & DEFER_THEME) != 0 {
+            ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    toolbar.update_theme(hwnd);
+                } else {
+                    defer_flag(DEFER_THEME);
+                }
+            });
+        }
+        if (pending.flags & DEFER_DISMISS) != 0 {
+            ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    toolbar.dismiss(hwnd);
+                } else {
+                    defer_flag(DEFER_DISMISS);
+                }
+            });
+        }
+        if (pending.flags & DEFER_REFRESH) != 0 {
+            ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    if let Some(selected) = PENDING.lock().ok().and_then(|mut slot| slot.take()) {
+                        toolbar.refresh(hwnd, selected);
+                    }
+                } else {
+                    defer_flag(DEFER_REFRESH);
+                }
+            });
+        }
+        if let Some(kind) = pending.tool_menu {
+            let selected = ACTIVE.with(|active| {
+                let Ok(mut toolbar) = active.try_borrow_mut() else {
+                    DEFERRED.with(|slot| slot.borrow_mut().tool_menu = Some(kind));
+                    return None;
+                };
+                if toolbar.open_panel(hwnd, kind) {
+                    None
+                } else {
+                    toolbar.take_for_menu(hwnd)
+                }
+            });
+            if let Some(selection) = selected {
+                menu::toolbar_menu(hwnd, kind, selection, None);
+            }
+        }
+        if let Some((kind, choice_raw)) = pending.panel_choice {
+            let choice = ACTIVE.with(|active| {
+                if let Ok(mut toolbar) = active.try_borrow_mut() {
+                    Some(toolbar.take_for_menu(hwnd))
+                } else {
+                    DEFERRED.with(|slot| slot.borrow_mut().panel_choice = Some((kind, choice_raw)));
+                    None
+                }
+            });
+            if let Some(Some(selection)) = choice {
+                let chosen = (choice_raw != 0).then_some(choice_raw as usize);
+                menu::toolbar_menu(hwnd, kind, selection, chosen);
+            }
+        }
+    }
 }
 
 // All Win32 calls use handles from the current Windows session. The UI and COM
@@ -549,6 +659,14 @@ fn replace_selected_text(
     let mut copied = false;
     if edit_is_current(automation, previous, clicked) {
         if is_browser_window(previous.source) {
+            // Preserve non-text clipboard items (images, files) by attempting direct Unicode input
+            // first when CF_UNICODETEXT is absent; otherwise use private clipboard exclusion flags.
+            let has_non_text =
+                unsafe { IsClipboardFormatAvailable(13).is_err() && CountClipboardFormats() > 0 };
+            if has_non_text && toolbar::send_replacement(replacement, previous.source) {
+                return;
+            }
+            let was_empty = unsafe { CountClipboardFormats() == 0 };
             // SAFETY: Snapshot prior Unicode text without truncating normal payloads, use private
             // clipboard exclusion formats for the transient paste AND for restoring prior text so
             // password-manager secrets on the clipboard can never leak to Win+V or Cloud Clipboard.
@@ -556,10 +674,14 @@ fn replace_selected_text(
             copied = unsafe { copy_with_privacy(hwnd, replacement, true) };
             let seq_after = unsafe { GetClipboardSequenceNumber() };
             if copied && toolbar::send_edit(Action::Paste, previous.source) {
-                if let Some(prev_text) = prior {
+                if prior.is_some() || was_empty {
                     std::thread::sleep(Duration::from_millis(160));
                     if unsafe { GetClipboardSequenceNumber() } == seq_after {
-                        let _ = unsafe { copy_with_privacy(hwnd, &prev_text, true) };
+                        if let Some(prev_text) = prior {
+                            let _ = unsafe { copy_with_privacy(hwnd, &prev_text, true) };
+                        } else if was_empty {
+                            unsafe { clear_clipboard_owned(hwnd) };
+                        }
                     }
                 }
                 return;
@@ -744,6 +866,11 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
             return None;
         }
         let read = || {
+            if SafeArrayGetDim(array) != 1
+                || SafeArrayGetElemsize(array) as usize != size_of::<i32>()
+            {
+                return None;
+            }
             let low = SafeArrayGetLBound(array, 1).ok()?;
             let high = SafeArrayGetUBound(array, 1).ok()?;
             let length = i64::from(high) - i64::from(low) + 1;
@@ -773,6 +900,11 @@ fn range_anchor(range: &IUIAutomationTextRange) -> windows::core::Result<POINT> 
             return Err(windows::core::Error::from_hresult(E_FAIL));
         }
         let result = (|| {
+            if SafeArrayGetDim(bounds) != 1
+                || SafeArrayGetElemsize(bounds) as usize != size_of::<f64>()
+            {
+                return Err(windows::core::Error::from_hresult(E_FAIL));
+            }
             let low = SafeArrayGetLBound(bounds, 1)?;
             let high = SafeArrayGetUBound(bounds, 1)?;
             if i64::from(high) - i64::from(low) < 3 {
@@ -822,6 +954,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION if wp.0 != 0 => {
+                DEFERRED.with(|slot| *slot.borrow_mut() = DeferredMessages::default());
+                about::close();
                 settings::close();
                 ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
@@ -833,9 +967,11 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                DEFERRED.with(|slot| *slot.borrow_mut() = DeferredMessages::default());
                 if let Some(queue) = REQUESTS.get() {
                     queue.close();
                 }
+                about::close();
                 settings::close();
                 ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
@@ -849,13 +985,18 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             ACTIVATE_EXISTING => {
                 let _ = settings::open(hwnd);
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.update_theme(hwnd);
+                        true
                     } else {
-                        let _ = PostMessageW(Some(hwnd), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+                        defer_flag(DEFER_THEME);
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             registered
@@ -868,30 +1009,35 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             menu::TRAY_EVENT if matches!(lp.0 as u32, WM_LBUTTONUP | WM_LBUTTONDBLCLK) => {
                 let _ = settings::open(hwnd);
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.update_theme(hwnd);
+                        true
                     } else {
-                        let _ = PostMessageW(Some(hwnd), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+                        defer_flag(DEFER_THEME);
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             menu::TRAY_EVENT if matches!(lp.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
                 menu::show_tray_menu(hwnd);
                 if !menu::is_enabled() {
-                    ACTIVE.with(|active| {
+                    let ran = ACTIVE.with(|active| {
                         if let Ok(mut toolbar) = active.try_borrow_mut() {
                             toolbar.dismiss(hwnd);
+                            true
                         } else {
-                            let _ = PostMessageW(
-                                Some(hwnd),
-                                toolbar::PANEL_DISMISS,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                            defer_flag(DEFER_DISMISS);
+                            false
                         }
                     });
+                    if ran {
+                        drain_deferred(hwnd);
+                    }
                 }
                 LRESULT(0)
             }
@@ -900,13 +1046,18 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             toolbar::PANEL_DISMISS => {
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.dismiss(hwnd);
+                        true
                     } else {
-                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                        defer_flag(DEFER_DISMISS);
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             toolbar::PANEL_CHOICE => {
@@ -914,62 +1065,81 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         Some(toolbar.take_for_menu(hwnd))
                     } else {
-                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                        DEFERRED.with(|slot| slot.borrow_mut().panel_choice = Some((wp.0, lp.0)));
                         None
                     }
                 });
-                if let Some(Some(selection)) = choice {
-                    let chosen = (lp.0 != 0).then_some(lp.0 as usize);
-                    menu::toolbar_menu(hwnd, wp.0, selection, chosen);
+                if let Some(inner) = choice {
+                    if let Some(selection) = inner {
+                        let chosen = (lp.0 != 0).then_some(lp.0 as usize);
+                        menu::toolbar_menu(hwnd, wp.0, selection, chosen);
+                    }
+                    drain_deferred(hwnd);
                 }
                 LRESULT(0)
             }
             menu::TOOL_MENU => {
-                let selected = ACTIVE.with(|active| {
+                let (ran, selected) = ACTIVE.with(|active| {
                     let Ok(mut toolbar) = active.try_borrow_mut() else {
-                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
-                        return None;
+                        DEFERRED.with(|slot| slot.borrow_mut().tool_menu = Some(wp.0));
+                        return (false, None);
                     };
                     if toolbar.open_panel(hwnd, wp.0) {
-                        None
+                        (true, None)
                     } else {
-                        toolbar.take_for_menu(hwnd)
+                        (true, toolbar.take_for_menu(hwnd))
                     }
                 });
                 if let Some(selection) = selected {
                     menu::toolbar_menu(hwnd, wp.0, selection, None);
                 }
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             REFRESH => {
-                let busy = ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     let Ok(mut toolbar) = active.try_borrow_mut() else {
-                        return true;
+                        defer_flag(DEFER_REFRESH);
+                        return false;
                     };
                     if let Some(selected) = PENDING.lock().ok().and_then(|mut slot| slot.take()) {
                         toolbar.refresh(hwnd, selected);
                     }
-                    false
+                    true
                 });
-                if busy {
-                    let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                if ran {
+                    drain_deferred(hwnd);
                 }
                 LRESULT(0)
             }
             WM_TIMER => {
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.tick(hwnd);
+                        true
+                    } else {
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.pointer(hwnd, message, lp);
+                        true
+                    } else {
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -992,24 +1162,34 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_DISPLAYCHANGE => {
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
                         toolbar.reset_graphics(hwnd);
+                        true
                     } else {
-                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                        defer_flag(DEFER_DISPLAY);
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
-                menu::refresh_tray_icon(hwnd);
-                ACTIVE.with(|active| {
+                let ran = ACTIVE.with(|active| {
                     if let Ok(mut toolbar) = active.try_borrow_mut() {
+                        menu::refresh_tray_icon(hwnd);
                         toolbar.update_theme(hwnd);
+                        true
                     } else {
-                        let _ = PostMessageW(Some(hwnd), message, wp, lp);
+                        defer_flag(DEFER_TRAY_ICON | DEFER_THEME);
+                        false
                     }
                 });
+                if ran {
+                    drain_deferred(hwnd);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wp, lp),
@@ -1021,7 +1201,8 @@ unsafe fn read_clipboard_text(hwnd: HWND) -> Option<Vec<u16>> {
     // SAFETY: Reads CF_UNICODETEXT into an owned Vec<u16> while the clipboard lock is held.
     // Returns None if the clipboard payload exceeds 2M UTF-16 units (~4 MB) rather than truncating.
     unsafe {
-        if IsClipboardFormatAvailable(13).is_err() || OpenClipboard(Some(hwnd)).is_err() {
+        let owner = IsWindow(Some(hwnd)).as_bool().then_some(hwnd);
+        if IsClipboardFormatAvailable(13).is_err() || OpenClipboard(owner).is_err() {
             return None;
         }
         let result = (|| -> Option<Vec<u16>> {
@@ -1076,6 +1257,46 @@ unsafe fn set_clipboard_dword(format_name: PCWSTR, value: u32) {
     }
 }
 
+unsafe fn with_clipboard_owner<R>(hwnd: HWND, f: impl FnOnce(HWND) -> R) -> Option<R> {
+    // SAFETY: EmptyClipboard + SetClipboardData require a live owner HWND; if the main popup
+    // was destroyed during shutdown, create a short-lived message-only STATIC window on this thread.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            return Some(f(hwnd));
+        }
+        let temp = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        let out = f(temp);
+        let _ = DestroyWindow(temp);
+        Some(out)
+    }
+}
+
+unsafe fn clear_clipboard_owned(hwnd: HWND) {
+    // SAFETY: Empties transient clipboard contents using a live clipboard owner window.
+    unsafe {
+        let _ = with_clipboard_owner(hwnd, |owner| {
+            if OpenClipboard(Some(owner)).is_ok() {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+        });
+    }
+}
+
 unsafe fn copy_with_privacy(hwnd: HWND, text: &[u16], exclude_from_history: bool) -> bool {
     // SAFETY: The allocated block has room for the UTF-16 text and terminator.
     // Successful SetClipboardData transfers ownership to Windows.
@@ -1090,17 +1311,21 @@ unsafe fn copy_with_privacy(hwnd: HWND, text: &[u16], exclude_from_history: bool
         }
         std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
         let _ = GlobalUnlock(block);
-        let mut transferred = false;
-        if OpenClipboard(Some(hwnd)).is_ok() {
-            transferred =
-                EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(block.0))).is_ok();
-            if transferred && exclude_from_history {
-                set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
-                set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
-                set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+        let transferred = with_clipboard_owner(hwnd, |owner| {
+            let mut ok = false;
+            if OpenClipboard(Some(owner)).is_ok() {
+                ok =
+                    EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(block.0))).is_ok();
+                if ok && exclude_from_history {
+                    set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
+                    set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
+                    set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
+                }
+                let _ = CloseClipboard();
             }
-            let _ = CloseClipboard();
-        }
+            ok
+        })
+        .unwrap_or(false);
         if !transferred {
             let _ = GlobalFree(Some(block));
         }
@@ -1209,5 +1434,64 @@ mod click_tests {
         ));
         queue.close();
         assert!(queue.recv().is_none());
+    }
+
+    #[test]
+    fn worker_queue_preserves_allow_caret_when_coalescing_same_source() {
+        let queue = WorkerQueue::new();
+        let now = Instant::now();
+        assert!(
+            queue
+                .try_send(Request::Selection {
+                    source: 42,
+                    at: now,
+                    allow_caret: true,
+                })
+                .is_ok()
+        );
+        assert!(
+            queue
+                .try_send(Request::Selection {
+                    source: 42,
+                    at: now,
+                    allow_caret: false,
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            queue.recv(),
+            Some(Request::Selection {
+                source: 42,
+                allow_caret: true,
+                ..
+            })
+        ));
+        // Switching foreground window resets allow_caret.
+        assert!(
+            queue
+                .try_send(Request::Selection {
+                    source: 42,
+                    at: now,
+                    allow_caret: true,
+                })
+                .is_ok()
+        );
+        assert!(
+            queue
+                .try_send(Request::Selection {
+                    source: 99,
+                    at: now,
+                    allow_caret: false,
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            queue.recv(),
+            Some(Request::Selection {
+                source: 99,
+                allow_caret: false,
+                ..
+            })
+        ));
     }
 }
