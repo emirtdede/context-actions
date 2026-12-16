@@ -2860,13 +2860,28 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                         } else {
                             selected as usize
                         };
-                        pref.set(stored);
-                        if id == 101 {
-                            OWNER.with(|owner| menu::refresh_tray_icon(owner.get()));
-                            let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
+                        if pref.set(stored) {
+                            if id == 101 {
+                                OWNER.with(|owner| menu::refresh_tray_icon(owner.get()));
+                                let _ = PostMessageW(Some(hwnd), REBUILD_UI, WPARAM(0), LPARAM(0));
+                            } else {
+                                let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
+                                invalidate_preview(hwnd);
+                            }
                         } else {
+                            let current = if matches!(pref, Preference::Size) {
+                                size_pref_to_combo(pref.get())
+                            } else {
+                                pref.get()
+                            };
+                            SendMessageW(
+                                HWND(lp.0 as _),
+                                CB_SETCURSEL,
+                                Some(WPARAM(current)),
+                                None,
+                            );
                             let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
-                            invalidate_preview(hwnd);
+                            OWNER.with(|owner| menu::notify_save_failed(owner.get()));
                         }
                     }
                 } else if matches!(notification as u32, CBN_CLOSEUP | CBN_DROPDOWN)
@@ -2908,7 +2923,9 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                             transform_picker::open(hwnd, TRANSFORM_CHANGED);
                         }
                         200..=207 => {
-                            let _ = menu::toggle_visibility(id - 200);
+                            OWNER.with(|owner| {
+                                let _ = menu::toggle_visibility(owner.get(), id - 200);
+                            });
                             set_check(HWND(lp.0 as _), menu::visible(id - 200));
                             invalidate_preview(hwnd);
                         }

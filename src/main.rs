@@ -747,11 +747,14 @@ fn replace_selected_text(
                         ClipboardSnapshot::Text(prev_text) => Some(prev_text.as_slice()),
                         _ => None,
                     };
-                    if let Some(seq_after) = unsafe { copy_with_privacy(hwnd, replacement, true) } {
+                    let write = unsafe { copy_with_privacy(hwnd, replacement, true) };
+                    if write.copied {
                         if toolbar::send_edit(Action::Paste, previous.source) {
-                            std::thread::sleep(Duration::from_millis(160));
-                            unsafe {
-                                restore_clipboard_if_unchanged(hwnd, seq_after, prior);
+                            if let Some(seq_after) = write.restore_seq {
+                                std::thread::sleep(Duration::from_millis(160));
+                                unsafe {
+                                    restore_clipboard_if_unchanged(hwnd, seq_after, prior);
+                                }
                             }
                             return;
                         }
@@ -759,7 +762,7 @@ fn replace_selected_text(
                         // clean user-visible copy (or restore prior clipboard if clean copy fails)
                         // so ExcludeClipboardContentFromMonitorProcessing is never left behind.
                         copied = unsafe { copy(hwnd, replacement) };
-                        if !copied {
+                        if !copied && let Some(seq_after) = write.restore_seq {
                             unsafe {
                                 restore_clipboard_if_unchanged(hwnd, seq_after, prior);
                             }
@@ -1471,6 +1474,11 @@ unsafe fn with_clipboard_owner<R>(hwnd: HWND, f: impl FnOnce(HWND) -> R) -> Opti
     }
 }
 
+struct ClipboardWrite {
+    copied: bool,
+    restore_seq: Option<u32>,
+}
+
 unsafe fn restore_clipboard_if_unchanged(hwnd: HWND, expected_seq: u32, prior: Option<&[u16]>) {
     // SAFETY: Checks GetClipboardSequenceNumber strictly while holding OpenClipboard so concurrent
     // copies from another process can never be overwritten (eliminates TOCTOU race).
@@ -1492,6 +1500,7 @@ unsafe fn restore_clipboard_if_unchanged(hwnd: HWND, expected_seq: u32, prior: O
         };
         let transferred = with_clipboard_owner(hwnd, |owner| {
             let mut moved = false;
+            let mut emptied_only = false;
             if OpenClipboard(Some(owner)).is_ok() {
                 if GetClipboardSequenceNumber() == expected_seq && EmptyClipboard().is_ok() {
                     match block {
@@ -1500,22 +1509,32 @@ unsafe fn restore_clipboard_if_unchanged(hwnd: HWND, expected_seq: u32, prior: O
                             if moved {
                                 // Keep normal clipboard monitors working (never attach
                                 // ExcludeClipboardContentFromMonitorProcessing on restore), while
-                                // avoiding duplicate Windows Clipboard History/Cloud entries and
-                                // recording our own restored sequence number for future snapshots.
+                                // avoiding duplicate Windows Clipboard History/Cloud entries.
                                 set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
                                 set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
-                                LAST_RESTORED_CLIPBOARD_SEQ.store(
-                                    u64::from(GetClipboardSequenceNumber()) | RESTORED_SEQ_VALID,
-                                    Ordering::Relaxed,
-                                );
                             }
                         }
                         None => {
-                            LAST_RESTORED_CLIPBOARD_SEQ.store(0, Ordering::Relaxed);
+                            emptied_only = true;
                         }
                     }
                 }
                 let _ = CloseClipboard();
+            }
+            // Capture LAST_RESTORED_CLIPBOARD_SEQ strictly AFTER CloseClipboard() because Windows
+            // synthesizes CF_LOCALE / CF_TEXT / CF_OEMTEXT inside NtUserCloseClipboard and
+            // increments GetClipboardSequenceNumber() for each synthesized format.
+            if moved {
+                if GetClipboardOwner().is_ok_and(|cur| cur == owner) {
+                    LAST_RESTORED_CLIPBOARD_SEQ.store(
+                        u64::from(GetClipboardSequenceNumber()) | RESTORED_SEQ_VALID,
+                        Ordering::Relaxed,
+                    );
+                } else {
+                    LAST_RESTORED_CLIPBOARD_SEQ.store(0, Ordering::Relaxed);
+                }
+            } else if emptied_only {
+                LAST_RESTORED_CLIPBOARD_SEQ.store(0, Ordering::Relaxed);
             }
             moved
         })
@@ -1528,49 +1547,77 @@ unsafe fn restore_clipboard_if_unchanged(hwnd: HWND, expected_seq: u32, prior: O
     }
 }
 
-unsafe fn copy_with_privacy(hwnd: HWND, text: &[u16], exclude_from_history: bool) -> Option<u32> {
+unsafe fn copy_with_privacy(
+    hwnd: HWND,
+    text: &[u16],
+    exclude_from_history: bool,
+) -> ClipboardWrite {
     // SAFETY: The allocated block has room for the UTF-16 text and terminator.
-    // Successful SetClipboardData transfers ownership to Windows, and the resulting
-    // clipboard sequence number is captured before CloseClipboard releases the lock.
+    // Successful SetClipboardData transfers ownership to Windows (so `block` is only freed
+    // when `!result.copied`). GetClipboardSequenceNumber() is read strictly AFTER CloseClipboard()
+    // so Windows's synthesized CF_LOCALE / CF_TEXT / CF_OEMTEXT increments are included, guarded
+    // by GetClipboardOwner() == owner while `owner` is still live.
     unsafe {
         let Ok(block) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (text.len() + 1) * 2) else {
-            return None;
+            return ClipboardWrite {
+                copied: false,
+                restore_seq: None,
+            };
         };
         let output = GlobalLock(block).cast::<u16>();
         if output.is_null() {
             let _ = GlobalFree(Some(block));
-            return None;
+            return ClipboardWrite {
+                copied: false,
+                restore_seq: None,
+            };
         }
         std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
         let _ = GlobalUnlock(block);
-        let seq = with_clipboard_owner(hwnd, |owner| {
-            let mut captured = None;
+        let result = with_clipboard_owner(hwnd, |owner| {
+            let mut copied = false;
             if OpenClipboard(Some(owner)).is_ok() {
-                let ok =
+                copied =
                     EmptyClipboard().is_ok() && SetClipboardData(13, Some(HANDLE(block.0))).is_ok();
-                if ok {
-                    if exclude_from_history {
-                        set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
-                        set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
-                        set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
-                    }
-                    captured = Some(GetClipboardSequenceNumber());
+                if copied && exclude_from_history {
+                    set_clipboard_dword(w!("ExcludeClipboardContentFromMonitorProcessing"), 0);
+                    set_clipboard_dword(w!("CanIncludeInClipboardHistory"), 0);
+                    set_clipboard_dword(w!("CanUploadToCloudClipboard"), 0);
                 }
                 let _ = CloseClipboard();
             }
-            captured
+            if !copied {
+                return ClipboardWrite {
+                    copied: false,
+                    restore_seq: None,
+                };
+            }
+            if !exclude_from_history {
+                LAST_RESTORED_CLIPBOARD_SEQ.store(0, Ordering::Relaxed);
+            }
+            let restore_seq = GetClipboardOwner()
+                .ok()
+                .filter(|&cur| cur == owner)
+                .map(|_| GetClipboardSequenceNumber());
+            ClipboardWrite {
+                copied: true,
+                restore_seq,
+            }
         })
-        .flatten();
-        if seq.is_none() {
+        .unwrap_or(ClipboardWrite {
+            copied: false,
+            restore_seq: None,
+        });
+        if !result.copied {
             let _ = GlobalFree(Some(block));
         }
-        seq
+        result
     }
 }
 
 unsafe fn copy(hwnd: HWND, text: &[u16]) -> bool {
     // SAFETY: Explicit user Copy action writes Unicode text to the clipboard normally.
-    unsafe { copy_with_privacy(hwnd, text, false).is_some() }
+    unsafe { copy_with_privacy(hwnd, text, false).copied }
 }
 
 #[cfg(test)]

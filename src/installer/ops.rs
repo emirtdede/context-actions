@@ -441,7 +441,7 @@ pub(super) fn run_install(
         && let Some(lang_idx) = cfg.locale.app_pref_language()
     {
         menu::load_settings();
-        menu::Preference::Language.set(lang_idx);
+        let _ = menu::Preference::Language.set(lang_idx);
     }
 
     report(94, ProgressStage::Finalize);

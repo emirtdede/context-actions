@@ -83,17 +83,16 @@ impl Preference {
         ((bits >> shift) & mask) as usize
     }
 
-    pub(super) fn set(self, choice: usize) {
+    pub(super) fn set(self, choice: usize) -> bool {
         let old = PREFERENCES.load(Relaxed);
         if matches!(self, Self::Size) {
             let val = (choice as u32) & 7;
             let cleared = old & !((3 << 15) | (1 << 29));
             let next = cleared | ((val & 3) << 15) | (((val >> 2) & 1) << 29);
-            save_preferences(next);
-            return;
+            return save_preferences(next);
         }
         let (shift, mask) = self.field();
-        save_preferences((old & !(mask << shift)) | ((choice as u32 & mask) << shift));
+        save_preferences((old & !(mask << shift)) | ((choice as u32 & mask) << shift))
     }
 }
 
@@ -140,9 +139,23 @@ pub(super) fn set_enabled(hwnd: HWND, enabled: bool) {
     };
     if save_preferences(next) {
         ENABLED.store(enabled, Relaxed);
+    } else {
+        notify_save_failed(hwnd);
     }
     refresh_tray_icon(hwnd);
     super::settings::sync_enabled();
+}
+
+pub(super) fn notify_save_failed(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let message = if tr() {
+        "Tercih kaydedilemedi."
+    } else {
+        "The preference could not be saved."
+    };
+    show_tray_toast(hwnd, message, true);
 }
 
 pub(super) fn show_tray_toast(hwnd: HWND, body: &str, warning: bool) {
@@ -513,6 +526,8 @@ pub(super) fn hotkey_conflict_notice(hwnd: HWND) {
 pub(super) fn restore_defaults(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32) {
     if save_preferences(DEFAULTS) {
         ENABLED.store(true, Relaxed);
+    } else {
+        notify_save_failed(hwnd);
     }
     // DEFAULTS already stores legacy Preference::Transform = 0, so skip the redundant registry write.
     save_transform_mask_inner(ALL_TRANSFORMS_MASK, false);
@@ -529,14 +544,19 @@ pub(super) fn restore_defaults(hwnd: HWND, notify_hwnd: HWND, notify_msg: u32) {
     }
 }
 
-pub(super) fn toggle_visibility(index: usize) -> bool {
+pub(super) fn toggle_visibility(hwnd: HWND, index: usize) -> bool {
     let current = PREFERENCES.load(Relaxed);
     let bit = 1_u32 << index;
     let next = current ^ bit;
     if (next & 0xFF) == 0 {
         return false;
     }
-    save_preferences(next)
+    if save_preferences(next) {
+        true
+    } else {
+        notify_save_failed(hwnd);
+        false
+    }
 }
 
 pub(super) fn transform_order() -> [u8; TRANSFORM_COUNT] {
@@ -687,7 +707,7 @@ fn save_transform_mask_inner(mask: u32, sync_legacy_pref: bool) {
         } else {
             0
         };
-        Preference::Transform.set(legacy);
+        let _ = Preference::Transform.set(legacy);
     }
     // SAFETY: Only this application's transform selection mask is written to HKCU.
     unsafe {
@@ -766,13 +786,6 @@ fn save_preferences(value: u32) -> bool {
         PREFERENCES.store(value, Relaxed);
         true
     } else {
-        let message = if tr() {
-            w!("Tercih kaydedilemedi.")
-        } else {
-            w!("The preference could not be saved.")
-        };
-        // SAFETY: Both strings are static.
-        unsafe { MessageBoxW(None, message, w!("Context Actions"), MB_OK | MB_ICONWARNING) };
         false
     }
 }
