@@ -22,7 +22,7 @@ $folder = Join-Path $Destination "Context Actions $Architecture"
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $exe = Join-Path $folder "Context Actions.exe"
 Copy-Item -LiteralPath $source -Destination $exe -Force
-foreach ($name in @("README.md", "PRIVACY.md", "THIRD_PARTY_NOTICES.txt")) {
+foreach ($name in @("README.md", "LICENSE", "PRIVACY.md", "SECURITY.md", "THIRD_PARTY_NOTICES.txt")) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$name") -Destination $folder -Force
 }
 

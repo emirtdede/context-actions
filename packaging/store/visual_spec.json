@@ -1,0 +1,93 @@
+{
+  "brand": {
+    "name": "Context Actions",
+    "publisherUpper": "VELLIUM",
+    "showSlidePublisherMark": false,
+    "logoPath": "../../assets/app-icon.svg"
+  },
+  "output": {
+    "screenshotsDir": "../../dist/store-submission/images/screenshots",
+    "storeArtDir": "../../dist/store-submission/images/store"
+  },
+  "promotional": {
+    "eyebrow": "",
+    "showPosterPublisher": false,
+    "heroLead": "Select text in any Windows app to copy, search, translate, and format instantly from a floating glass toolbar or radial wheel.",
+    "featureChips": [
+      "WINDOWS GLASS",
+      "RADIAL WHEEL",
+      "27 TRANSFORMS",
+      "100% LOCAL",
+      "ZERO TELEMETRY"
+    ],
+    "posterSubtitle": "Instant floating text actions and radial wheel for Windows 11.",
+    "boxArtTagline": "FLOATING TEXT ACTIONS FOR WINDOWS",
+    "heroPrimaryImage": "../../dist/store-raw/01-radial-wheel-glass.png",
+    "superHeroPrimaryImage": "../../dist/store-raw/01-radial-wheel-glass.png",
+    "posterPortraitImage": "../../dist/store-raw/portrait-wheel-glass.png"
+  },
+  "slides": [
+    {
+      "layout": "framed-window",
+      "image": "../../dist/store-raw/01-radial-wheel-glass.png",
+      "kicker": "RADIAL ACTION WHEEL",
+      "headline": "Every text action right under your cursor.",
+      "subtitle": "Select text anywhere on Windows 11 to summon a live translucent glass wheel for instant copy, paste, search, translate, and formatting."
+    },
+    {
+      "layout": "framed-window",
+      "image": "../../dist/store-raw/02-horizontal-acrylic-panel.png",
+      "kicker": "HORIZONTAL BAR & TRANSFORMS",
+      "headline": "Format text in a single click.",
+      "subtitle": "Switch to a frosted Acrylic bar with attached transform pages for casing, whitespace cleanup, sorting, URL encoding, and Base64."
+    },
+    {
+      "layout": "framed-window",
+      "image": "../../dist/store-raw/03-radial-subwheel-more.png",
+      "kicker": "SECOND-LAYER RADIAL MENU",
+      "headline": "Expand into more tools without leaving the wheel.",
+      "subtitle": "Open plain-text copy, word counts, web links, search, translate, and settings inside a pure circular second wheel."
+    },
+    {
+      "layout": "dual-stage",
+      "primaryImage": "../../dist/store-raw/05-transform-manager.png",
+      "secondaryImage": "../../dist/store-raw/04-settings-amoled-radial.png",
+      "leftLabel": "TRANSFORM ORDER",
+      "leftBadge": "27 TOOLS",
+      "rightLabel": "SETTINGS & LIVE PREVIEW",
+      "rightBadge": "AMOLED",
+      "kicker": "CUSTOMIZE EVERY DETAIL",
+      "headline": "Choose your layout, size, and favorite transforms.",
+      "subtitle": "Preview six surface materials across five backdrops and reorder exactly which text transforms appear on your toolbar."
+    },
+    {
+      "layout": "framed-window",
+      "accent": "indigo",
+      "image": "../../dist/store-raw/06-settings-pure-white-bar.png",
+      "kicker": "SIX THEMES & FIVE SIZES",
+      "headline": "From luminous glass to crisp high-contrast surfaces.",
+      "subtitle": "Pick Windows Glass, Soft Glass (Mica), Frosted Glass (Acrylic), AMOLED Black, Pure White, or Dark Gray in five size presets."
+    },
+    {
+      "layout": "framed-window",
+      "image": "../../dist/store-raw/08-dark-gray-icon-wheel.png",
+      "kicker": "MINIMAL ICON-ONLY MODE",
+      "headline": "Stay focused with clean compact controls.",
+      "subtitle": "Hide text labels for a sleek icon-only wheel that stays out of your way while reading, writing, or coding."
+    },
+    {
+      "layout": "framed-window",
+      "image": "../../dist/store-raw/07-about-legal-store.png",
+      "kicker": "BUILT FOR PRIVACY",
+      "headline": "100% local processing with zero telemetry.",
+      "subtitle": "No background network requests, no keystroke logging, no clipboard history, and automatic protection on password fields."
+    },
+    {
+      "layout": "framed-window",
+      "image": "../../dist/store-raw/09-horizontal-acrylic-bar.png",
+      "kicker": "CLEAN FLOATING BAR",
+      "headline": "Instant startup and featherweight memory footprint.",
+      "subtitle": "Built natively for Windows 11 with smooth glass effects, High Contrast support, and full English and Turkish interfaces."
+    }
+  ]
+}

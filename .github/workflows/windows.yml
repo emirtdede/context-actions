@@ -34,10 +34,17 @@ jobs:
       - name: Package unsigned portable build
         shell: pwsh
         run: ./scripts/package-portable.ps1 -Architecture ${{ matrix.architecture }} -Binary "target/${{ matrix.target }}/release/context-actions.exe" -Destination dist
+      - name: Package unsigned Microsoft Store MSIX
+        shell: pwsh
+        run: ./scripts/package-msix.ps1 -Architecture ${{ matrix.architecture }} -Binary "target/${{ matrix.target }}/release/context-actions.exe" -Version 1.0.0.0 -Destination dist
       - uses: actions/upload-artifact@v4
         with:
           name: Context-Actions-${{ matrix.architecture }}-unsigned
-          path: dist/
+          path: |
+            dist/Context Actions ${{ matrix.architecture }}.zip
+            dist/Context Actions ${{ matrix.architecture }}.zip.sha256
+            dist/ContextActions_1.0.0.0_${{ matrix.architecture }}.msix
+            dist/ContextActions_1.0.0.0_${{ matrix.architecture }}.msix.sha256
 
   dependencies:
     runs-on: ubuntu-latest
