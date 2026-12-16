@@ -1,4 +1,4 @@
-use super::{REQUESTS, Request, Selection, copy};
+use super::{REQUESTS, Request, Selection, copy, menu};
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -9,7 +9,6 @@ mod glass;
 use windows::{
     Win32::{
         Foundation::*,
-        Globalization::GetUserDefaultUILanguage,
         Graphics::{Dwm::*, Gdi::*},
         System::{DataExchange::IsClipboardFormatAvailable, Variant::*},
         UI::{
@@ -26,7 +25,16 @@ use windows::{
 const CONFIRM: Duration = Duration::from_millis(1050);
 const VISIBLE: Duration = Duration::from_secs(5);
 const IDLE_TIMER: usize = 1;
-const ACTIONS: [Action; 4] = [Action::Cut, Action::Copy, Action::Paste, Action::Delete];
+pub(super) const ACTIONS: [Action; 8] = [
+    Action::Cut,
+    Action::Copy,
+    Action::Paste,
+    Action::Delete,
+    Action::Search,
+    Action::Translate,
+    Action::Transform,
+    Action::More,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -34,10 +42,14 @@ pub(super) enum Action {
     Copy,
     Paste,
     Delete,
+    Search,
+    Translate,
+    Transform,
+    More,
 }
 
 impl Action {
-    fn label(self, tr: bool, copied: bool) -> &'static str {
+    pub(super) fn label(self, tr: bool, copied: bool) -> &'static str {
         match (self, tr, copied) {
             (Self::Cut, true, _) => "Kes",
             (Self::Cut, false, _) => "Cut",
@@ -49,6 +61,14 @@ impl Action {
             (Self::Paste, false, _) => "Paste",
             (Self::Delete, true, _) => "Sil",
             (Self::Delete, false, _) => "Delete",
+            (Self::Search, true, _) => "Ara",
+            (Self::Search, false, _) => "Search",
+            (Self::Translate, true, _) => "Çevir",
+            (Self::Translate, false, _) => "Translate",
+            (Self::Transform, true, _) => "Dönüştür",
+            (Self::Transform, false, _) => "Transform",
+            (Self::More, true, _) => "Diğer",
+            (Self::More, false, _) => "More",
         }
     }
 }
@@ -65,6 +85,9 @@ pub(super) struct Surface {
     glass: RefCell<Option<glass::Glass>>,
     attempted_glass: bool,
     high_contrast: bool,
+    radial: bool,
+    content: usize,
+    light: bool,
 }
 
 impl Surface {
@@ -81,12 +104,25 @@ impl Surface {
             glass: RefCell::new(None),
             attempted_glass: false,
             high_contrast: false,
+            radial: false,
+            content: 0,
+            light: false,
         }
+    }
+
+    pub(super) fn take_for_menu(&mut self, hwnd: HWND) -> Option<Selection> {
+        let selection = self.selection.take();
+        self.hide(hwnd);
+        selection
     }
 
     pub(super) fn refresh(&mut self, hwnd: HWND, selection: Option<Selection>) {
         // SAFETY: Called on the toolbar's owning thread with its live HWND.
         unsafe {
+            if !menu::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                self.hide(hwnd);
+                return;
+            }
             let Some(selection) = selection.filter(|item| {
                 item.at.elapsed() <= super::MAX_AGE
                     && GetForegroundWindow().0 as isize == item.source
@@ -103,6 +139,7 @@ impl Surface {
                     && old.anchor == selection.anchor
                     && old.text == selection.text
                     && old.editable == selection.editable
+                    && old.protected == selection.protected
                     && old.edit_target == selection.edit_target
             }) {
                 return;
@@ -119,28 +156,50 @@ impl Surface {
                 return;
             }
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical);
-            self.dpi = dpi as i32;
+            use menu::Preference;
+            self.radial = Preference::Layout.get() == 1;
+            self.content = Preference::Content.get();
+            self.dpi = dpi as i32 * [100, 85, 115, 130][Preference::Size.get()] / 100;
             self.actions.clear();
             self.enabled.clear();
             let has_text = !selection.text.is_empty();
             let has_clipboard_text = IsClipboardFormatAvailable(13).is_ok();
-            self.enabled.extend(ACTIONS.into_iter().filter(|action| {
-                action_available(*action, has_text, selection.editable, has_clipboard_text)
-            }));
-            if has_text {
-                self.actions.extend_from_slice(&self.enabled);
+            let candidates = if has_text {
+                &ACTIONS[..]
             } else {
-                self.actions.extend(ACTIONS);
+                &ACTIONS[..4]
+            };
+            for (index, action) in candidates.iter().copied().enumerate() {
+                if !menu::visible(index)
+                    || (action == Action::Translate && menu::visible(7))
+                    || (selection.protected && !matches!(action, Action::Paste | Action::Delete))
+                {
+                    continue;
+                }
+                if action_available(action, has_text, selection.editable, has_clipboard_text)
+                    || (selection.protected && action == Action::Delete)
+                {
+                    self.enabled.push(action);
+                    self.actions.push(action);
+                } else if !has_text {
+                    self.actions.push(action);
+                }
             }
             if self.actions.is_empty() {
                 self.hide(hwnd);
                 return;
             }
-            let width = self.px(16) + self.px(76) * self.actions.len() as i32;
-            let height = self.px(64);
+            let (width, height) = self.logical_size();
             let work = info.rcWork;
+            self.dpi = self
+                .dpi
+                .min((work.right - work.left) * 96 / width)
+                .min((work.bottom - work.top) * 96 / height)
+                .max(1);
+            let (width, height) = (self.px(width), self.px(height));
             let above = selection.anchor.y.saturating_sub(height + self.px(10));
-            let y = if has_text { above } else { above.max(work.top) };
+            let below = selection.anchor.y.saturating_add(self.px(25));
+            let y = if above >= work.top { above } else { below };
             if work.right - work.left < width || y < work.top || y > work.bottom - height {
                 self.hide(hwnd);
                 return;
@@ -152,6 +211,31 @@ impl Surface {
             self.deadline = Some(Instant::now() + VISIBLE);
             self.selection = Some(selection);
             self.theme_changed(hwnd);
+            let region = if self.is_wheel() {
+                CreateEllipticRgn(0, 0, width + 1, height + 1)
+            } else {
+                HRGN::default()
+            };
+            if SetWindowRgn(hwnd, (!region.is_invalid()).then_some(region), false) == 0
+                && !region.is_invalid()
+            {
+                let _ = DeleteObject(region.into());
+            }
+            let opening = !IsWindowVisible(hwnd).as_bool();
+            let mut animation_enabled = windows::core::BOOL(0);
+            if opening
+                && let Some(glass) = self.glass.get_mut().as_ref()
+                && SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some((&mut animation_enabled as *mut windows::core::BOOL).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+                && animation_enabled.as_bool()
+            {
+                let _ = glass.animate_open();
+            }
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -221,6 +305,15 @@ impl Surface {
                                 self.confirm_copy(Instant::now());
                                 self.redraw(hwnd);
                             }
+                        } else if let Some(item) = match action {
+                            Action::Search => Some(1),
+                            Action::Translate => Some(2),
+                            Action::Transform => Some(3),
+                            Action::More => Some(4),
+                            _ => None,
+                        } {
+                            let _ =
+                                PostMessageW(Some(hwnd), menu::TOOL_MENU, WPARAM(item), LPARAM(0));
                         } else if let Some(requests) = REQUESTS.get()
                             && requests
                                 .try_send(Request::Edit(action, item.clone(), Instant::now()))
@@ -260,12 +353,15 @@ impl Surface {
             let set = |key, value: i32| {
                 DwmSetWindowAttribute(hwnd, key, (&value as *const i32).cast(), 4)
             };
+            self.light = menu::light_surface();
             let _ = set(
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
-                i32::from(!self.high_contrast),
+                i32::from(!self.high_contrast && !self.light),
             );
             let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
-            let enabled = !self.high_contrast && glass::transparency_enabled();
+            let enabled = !self.high_contrast
+                && menu::Preference::Theme.get() == 0
+                && glass::transparency_enabled();
             if enabled && !self.attempted_glass {
                 self.attempted_glass = true;
                 *self.glass.get_mut() = glass::Glass::new(hwnd).ok();
@@ -286,12 +382,7 @@ impl Surface {
                 let mut bounds = RECT::default();
                 if GetClientRect(hwnd, &mut bounds).is_ok()
                     && surface
-                        .draw(
-                            self,
-                            bounds.right,
-                            bounds.bottom,
-                            GetUserDefaultUILanguage() & 0x3ff == 0x1f,
-                        )
+                        .draw(self, bounds.right, bounds.bottom, menu::tr())
                         .is_ok()
                 {
                     return;
@@ -319,15 +410,24 @@ impl Surface {
             }
             let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
             let old_brush = SelectObject(dc, brush.into());
+            let light = self.light;
             let text_color = if self.high_contrast {
                 COLORREF(GetSysColor(COLOR_WINDOWTEXT))
             } else {
-                rgb(244, 244, 247)
+                if light {
+                    rgb(0, 0, 0)
+                } else {
+                    rgb(244, 244, 247)
+                }
             };
             let background = if self.high_contrast {
                 COLORREF(GetSysColor(COLOR_WINDOW))
             } else {
-                rgb(33, 34, 39)
+                if light {
+                    rgb(255, 255, 255)
+                } else {
+                    rgb(0, 0, 0)
+                }
             };
             let _ = SetDCBrushColor(dc, background);
             FillRect(dc, &paint.rcPaint, brush);
@@ -349,10 +449,11 @@ impl Surface {
             );
             let old_font = SelectObject(dc, font.into());
             let _ = SetBkMode(dc, TRANSPARENT);
-            let tr = GetUserDefaultUILanguage() & 0x3ff == 0x1f;
+            let tr = menu::tr();
             for (index, action) in self.actions.iter().copied().enumerate() {
-                let left = self.px(8) + index as i32 * self.px(76);
-                let right = left + self.px(76);
+                let (left, top) = self.cell(index);
+                let right = self.px(left + 76);
+                let (left, top) = (self.px(left), self.px(top));
                 let confirmed = action == Action::Copy && self.copied_until.is_some();
                 let mut ink = if self.enabled.contains(&action) {
                     text_color
@@ -366,50 +467,62 @@ impl Surface {
                         ink = COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT));
                         COLORREF(GetSysColor(COLOR_HIGHLIGHT))
                     } else {
-                        rgb(63, 65, 74)
+                        if light {
+                            rgb(224, 230, 235)
+                        } else {
+                            rgb(53, 56, 64)
+                        }
                     };
                     let _ = SetDCBrushColor(dc, color);
                     let old = SelectObject(dc, GetStockObject(NULL_PEN));
                     let _ = RoundRect(
                         dc,
                         left + self.px(2),
-                        self.px(5),
+                        top + self.px(5),
                         right - self.px(2),
-                        self.px(59),
+                        top + self.px(59),
                         self.px(17),
                         self.px(17),
                     );
                     let _ = SelectObject(dc, old);
                 }
                 if confirmed && !self.high_contrast {
-                    ink = rgb(151, 236, 191);
+                    ink = if light {
+                        rgb(0, 102, 62)
+                    } else {
+                        rgb(151, 236, 191)
+                    };
                 }
-                let pen = CreatePen(PS_SOLID, self.px(2).max(1), ink);
-                let old_pen = SelectObject(dc, pen.into());
-                draw_icon(
-                    dc,
-                    action,
-                    confirmed,
-                    left + self.px(28),
-                    self.px(11),
-                    |value| self.px(value),
-                );
-                let _ = SelectObject(dc, old_pen);
-                let _ = DeleteObject(pen.into());
-                let _ = SetTextColor(dc, ink);
-                let mut label: Vec<_> = action.label(tr, confirmed).encode_utf16().collect();
-                let mut bounds = RECT {
-                    left,
-                    top: self.px(34),
-                    right,
-                    bottom: self.px(57),
-                };
-                DrawTextW(
-                    dc,
-                    &mut label,
-                    &mut bounds,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                if self.content != 2 {
+                    let pen = CreatePen(PS_SOLID, self.px(2).max(1), ink);
+                    let old_pen = SelectObject(dc, pen.into());
+                    draw_icon(
+                        dc,
+                        action,
+                        confirmed,
+                        left + self.px(28),
+                        top + self.px(if self.content == 1 { 22 } else { 11 }),
+                        |value| self.px(value),
+                    );
+                    let _ = SelectObject(dc, old_pen);
+                    let _ = DeleteObject(pen.into());
+                }
+                if self.content != 1 {
+                    let _ = SetTextColor(dc, ink);
+                    let mut label: Vec<_> = action.label(tr, confirmed).encode_utf16().collect();
+                    let mut bounds = RECT {
+                        left,
+                        top: top + self.px(if self.content == 2 { 0 } else { 34 }),
+                        right,
+                        bottom: top + self.px(if self.content == 2 { 64 } else { 57 }),
+                    };
+                    DrawTextW(
+                        dc,
+                        &mut label,
+                        &mut bounds,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
             }
             let _ = SelectObject(dc, old_font);
             let _ = SelectObject(dc, old_brush);
@@ -431,15 +544,51 @@ impl Surface {
         false
     }
 
-    fn hit(&self, x: i32, y: i32) -> Option<Action> {
-        let offset = x - self.px(8);
-        if offset < 0 || y < self.px(5) || y >= self.px(59) {
-            return None;
+    fn is_wheel(&self) -> bool {
+        self.radial && self.actions.len() > 1
+    }
+
+    fn wheel_radius(&self) -> i32 {
+        // Adjacent cells have at least 102 DIP between their centers.
+        let angle = std::f64::consts::PI / self.actions.len() as f64;
+        (51.0 / angle.sin()).ceil() as i32
+    }
+
+    fn logical_size(&self) -> (i32, i32) {
+        if self.is_wheel() {
+            let diameter = 2 * (self.wheel_radius() + 54);
+            (diameter, diameter)
+        } else {
+            (16 + 76 * self.actions.len() as i32, 64)
         }
+    }
+
+    fn cell(&self, index: usize) -> (i32, i32) {
+        if !self.is_wheel() {
+            return (8 + 76 * index as i32, 0);
+        }
+        let angle = std::f64::consts::TAU * index as f64 / self.actions.len() as f64;
+        let radius = self.wheel_radius();
+        let center = radius + 54;
+        let (sin, cos) = angle.sin_cos();
+        (
+            center + (sin * f64::from(radius)).round() as i32 - 38,
+            center - (cos * f64::from(radius)).round() as i32 - 32,
+        )
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<Action> {
         self.actions
-            .get((offset / self.px(76)) as usize)
+            .iter()
             .copied()
-            .filter(|action| self.enabled.contains(action))
+            .enumerate()
+            .find_map(|(index, action)| {
+                let (left, top) = self.cell(index);
+                ((self.px(left)..self.px(left + 76)).contains(&x)
+                    && (self.px(top + 5)..self.px(top + 59)).contains(&y)
+                    && self.enabled.contains(&action))
+                .then_some(action)
+            })
     }
 
     fn px(&self, dip: i32) -> i32 {
@@ -461,7 +610,9 @@ impl Surface {
 fn action_available(action: Action, has_text: bool, editable: bool, clipboard_text: bool) -> bool {
     match action {
         Action::Paste => editable && clipboard_text,
-        Action::Copy => has_text,
+        Action::Copy | Action::Search | Action::Translate | Action::Transform | Action::More => {
+            has_text
+        }
         Action::Cut | Action::Delete => editable && has_text,
     }
 }
@@ -503,6 +654,34 @@ fn icon_paths(action: Action, confirmed: bool) -> &'static [&'static [(i32, i32)
             &[(7, 11), (13, 11)],
             &[(7, 14), (12, 14)],
         ],
+        (Action::Search, _) => &[
+            &[
+                (11, 4),
+                (6, 4),
+                (3, 7),
+                (3, 11),
+                (6, 14),
+                (11, 14),
+                (14, 11),
+                (14, 7),
+                (11, 4),
+            ],
+            &[(13, 13), (18, 18)],
+        ],
+        (Action::Translate, _) => &[
+            &[(2, 5), (11, 5)],
+            &[(6, 2), (6, 5)],
+            &[(3, 8), (10, 14)],
+            &[(10, 5), (8, 10), (3, 14)],
+            &[(11, 17), (15, 8), (19, 17)],
+            &[(13, 13), (17, 13)],
+        ],
+        (Action::Transform, _) => &[&[(3, 7), (17, 7), (13, 3)], &[(17, 13), (3, 13), (7, 17)]],
+        (Action::More, _) => &[
+            &[(3, 10), (5, 10)],
+            &[(9, 10), (11, 10)],
+            &[(15, 10), (17, 10)],
+        ],
         (Action::Delete, _) => &[
             &[(3, 6), (17, 6)],
             &[(5, 7), (6, 17), (14, 17), (15, 7)],
@@ -528,7 +707,7 @@ pub(super) fn send_edit(action: Action, source: isize) {
         Action::Cut => VK_X,
         Action::Paste => VK_V,
         Action::Delete => VK_DELETE,
-        Action::Copy => return,
+        _ => return,
     };
     let stroke = |vk, flags| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -556,6 +735,29 @@ pub(super) fn send_edit(action: Action, source: isize) {
     } else {
         &inputs
     };
+    dispatch_input(sequence, source);
+}
+
+pub(super) fn send_replacement(text: &[u16], source: isize) {
+    let mut inputs = Vec::with_capacity(text.len() * 2);
+    for &unit in text {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    dispatch_input(&inputs, source);
+}
+
+fn dispatch_input(inputs: &[INPUT], source: isize) {
     // SAFETY: This runs only after an explicit click and fresh UIA selection verification.
     // SendInput respects the Windows integrity boundary. Do not inherit user modifiers.
     unsafe {
@@ -566,7 +768,7 @@ pub(super) fn send_edit(action: Action, source: isize) {
         {
             return;
         }
-        let _ = SendInput(sequence, size_of::<INPUT>() as i32);
+        let _ = SendInput(inputs, size_of::<INPUT>() as i32);
     }
 }
 
@@ -591,11 +793,29 @@ mod tests {
     #[test]
     fn empty_editable_field_offers_only_paste_when_clipboard_has_text() {
         let allowed = ACTIONS.map(|action| action_available(action, false, true, true));
-        assert_eq!(allowed, [false, false, true, false]);
+        assert_eq!(
+            allowed,
+            [false, false, true, false, false, false, false, false]
+        );
         for action in ACTIONS {
             assert!(!action_available(action, false, true, false));
             assert!(!action_available(action, false, false, true));
         }
+    }
+
+    #[test]
+    fn radial_buttons_share_geometry_with_hit_testing() {
+        let mut surface = Surface::new();
+        surface.radial = true;
+        surface.actions = ACTIONS.to_vec();
+        surface.enabled = surface.actions.clone();
+        let (width, height) = surface.logical_size();
+        assert_eq!(width, height);
+        for (index, action) in ACTIONS.into_iter().enumerate() {
+            let (left, top) = surface.cell(index);
+            assert!(surface.hit(left + 38, top + 32) == Some(action));
+        }
+        assert!(surface.hit(width / 2, height / 2).is_none());
     }
 
     #[test]

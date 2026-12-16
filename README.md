@@ -15,11 +15,26 @@ actions at the current caret. Click Copy once to see the brief Copied state. The
 stays open while this state returns to Copy. Turkish and English follow the
 Windows user interface language. Press Ctrl+Alt+Q to quit.
 
-The utility uses a bounded COM worker, excludes password fields, and holds
+The utility uses a bounded COM worker, does not read password field contents, and holds
 the selected text in memory temporarily. Copy writes to the clipboard only
 after an explicit click. Cut, Paste and Delete validate the focused element
 and selected text again before requesting the corresponding Windows keystroke.
 The app has no network client.
+
+Search and Translate open the provider you choose in your default browser.
+Transform offers local Unicode, casing, whitespace, line and encoding operations.
+It replaces safe, single-line results in supported editable fields and copies
+results in read-only fields or when a transformation cannot be inserted safely.
+Click the Context Actions notification-area icon to open the settings menu.
+Changes save automatically. Choose the theme, language, horizontal or radial
+layout, icon and label display, size, visible actions, and browser providers.
+Transform can open its menu or run one assigned operation directly.
+Defaults are Windows Glass, system language, horizontal layout, icon and label,
+normal size, Google Search, and Google Translate to Turkish. When transparency
+is disabled, Windows Glass follows the system's light or dark appearance.
+Restore defaults also clears this application's optional startup registration.
+
+See PRIVACY.md and docs/VERIFICATION.md for scope and validation details.
 
 Build with the stable Rust MSVC toolchain:
 

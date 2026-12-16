@@ -35,7 +35,8 @@ impl IUIAutomationEventHandler_Impl for SelectionEvents_Impl {
 }
 
 fn enqueue(source: HWND, allow_caret: bool) {
-    if !source.is_invalid()
+    if menu::ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+        && !source.is_invalid()
         && let Some(requests) = REQUESTS.get()
     {
         let _ = requests.try_send(Request::Selection {
@@ -46,6 +47,8 @@ fn enqueue(source: HWND, allow_caret: bool) {
     }
 }
 
+mod menu;
+mod text;
 mod toolbar;
 
 use toolbar::{Action, Surface};
@@ -62,6 +65,7 @@ struct Selection {
     anchor: POINT,
     text: Vec<u16>,
     editable: bool,
+    protected: bool,
     edit_target: Option<Vec<i32>>,
 }
 
@@ -72,8 +76,10 @@ enum Request {
         allow_caret: bool,
     },
     Edit(Action, Selection, Instant),
+    Replace(Selection, Vec<u16>, Instant),
 }
 
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static REQUESTS: OnceLock<SyncSender<Request>> = OnceLock::new();
 static PENDING: Mutex<Option<Selection>> = Mutex::new(None);
 thread_local! {
@@ -85,6 +91,7 @@ thread_local! {
 // All Win32 calls use handles from the current Windows session. The UI and COM
 // worker own their respective resources; only integer window identities cross threads.
 fn main() -> windows::core::Result<()> {
+    menu::load_settings();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -150,6 +157,8 @@ fn main() -> windows::core::Result<()> {
             u32::from(VK_SPACE.0),
         );
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(instance), 0)?;
+        let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        menu::notify_icon(popup, true);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -283,15 +292,16 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
                         allow_caret,
                     } => (source, at, allow_caret),
                     Request::Edit(action, previous, clicked) => {
-                        if let Ok(current) = query(&automation, previous.source, Instant::now())
-                            && current.editable
-                            && current.text == previous.text
-                            && (current.text.is_empty() || current.anchor == previous.anchor)
-                            && previous.edit_target.is_some()
-                            && current.edit_target == previous.edit_target
-                            && clicked.elapsed() <= MAX_AGE
+                        if (!previous.protected || matches!(action, Action::Paste | Action::Delete))
+                            && edit_is_current(&automation, &previous, clicked)
                         {
                             toolbar::send_edit(action, previous.source);
+                        }
+                        continue;
+                    }
+                    Request::Replace(previous, replacement, clicked) => {
+                        if !previous.protected && edit_is_current(&automation, &previous, clicked) {
+                            toolbar::send_replacement(&replacement, previous.source);
                         }
                         continue;
                     }
@@ -314,6 +324,20 @@ unsafe fn resolve_events(target: isize, receive: std::sync::mpsc::Receiver<Reque
     }
 }
 
+fn edit_is_current(automation: &IUIAutomation, previous: &Selection, clicked: Instant) -> bool {
+    // SAFETY: This runs on the initialized UI Automation worker.
+    clicked.elapsed() <= MAX_AGE
+        && unsafe { query(automation, previous.source, Instant::now()) }.is_ok_and(|current| {
+            current.editable
+                && current.protected == previous.protected
+                && current.text == previous.text
+                && (current.text.is_empty() || current.anchor == previous.anchor)
+                && previous.edit_target.is_some()
+                && current.edit_target == previous.edit_target
+                && clicked.elapsed() <= MAX_AGE
+        })
+}
+
 unsafe fn query(
     automation: &IUIAutomation,
     source: isize,
@@ -325,11 +349,11 @@ unsafe fn query(
         let element = automation.GetFocusedElement()?;
         let mut foreground_pid = 0;
         GetWindowThreadProcessId(HWND(source as _), Some(&mut foreground_pid));
-        if foreground_pid == 0
-            || element.CurrentProcessId()? as u32 != foreground_pid
-            || element.CurrentIsPassword()?.as_bool()
-        {
+        if foreground_pid == 0 || element.CurrentProcessId()? as u32 != foreground_pid {
             return Err(reject());
+        }
+        if element.CurrentIsPassword()?.as_bool() {
+            return protected_selection(&element, source, at);
         }
         let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
         let selected = pattern.GetSelection()?;
@@ -339,7 +363,7 @@ unsafe fn query(
         let range = selected.GetElement(0)?;
         // Verify the enclosing element too, before reading any text.
         if range.GetEnclosingElement()?.CurrentIsPassword()?.as_bool() {
-            return Err(reject());
+            return protected_selection(&element, source, at);
         }
         let text = range.GetText(16385)?;
         if text.len() > 16384
@@ -370,9 +394,53 @@ unsafe fn query(
             anchor,
             text: text.to_vec(),
             editable: edit_target.is_some(),
+            protected: false,
             edit_target,
         })
     }
+}
+
+fn protected_selection(
+    element: &IUIAutomationElement,
+    source: isize,
+    at: Instant,
+) -> windows::core::Result<Selection> {
+    // SAFETY: The password field is inspected only for control metadata and bounds.
+    unsafe {
+        if !element.CurrentIsEnabled()?.as_bool()
+            || !element.CurrentHasKeyboardFocus()?.as_bool()
+            || element.CurrentControlType()? != UIA_EditControlTypeId
+            || element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|pattern| pattern.CurrentIsReadOnly())
+                .is_ok_and(|value| value.as_bool())
+        {
+            return Err(windows::core::Error::from_hresult(E_FAIL));
+        }
+        let edit_target =
+            runtime_id(element).ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
+        Ok(Selection {
+            source,
+            at,
+            anchor: field_anchor(element)?,
+            text: Vec::new(),
+            editable: true,
+            protected: true,
+            edit_target: Some(edit_target),
+        })
+    }
+}
+
+fn field_anchor(element: &IUIAutomationElement) -> windows::core::Result<POINT> {
+    // SAFETY: Read only the element's bounds, never its value.
+    let bounds = unsafe { element.CurrentBoundingRectangle()? };
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+        return Err(windows::core::Error::from_hresult(E_FAIL));
+    }
+    Ok(POINT {
+        x: ((i64::from(bounds.left) + i64::from(bounds.right)) / 2) as i32,
+        y: bounds.top,
+    })
 }
 
 fn caret_anchor(
@@ -393,14 +461,7 @@ fn caret_anchor(
         {
             return Ok(anchor);
         }
-        let bounds = element.CurrentBoundingRectangle()?;
-        if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
-            return Err(windows::core::Error::from_hresult(E_FAIL));
-        }
-        Ok(POINT {
-            x: ((i64::from(bounds.left) + i64::from(bounds.right)) / 2) as i32,
-            y: bounds.top,
-        })
+        field_anchor(element)
     }
 }
 
@@ -479,7 +540,28 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                menu::notify_icon(hwnd, false);
                 PostQuitMessage(0);
+                LRESULT(0)
+            }
+            registered
+                if TASKBAR_CREATED
+                    .get()
+                    .is_some_and(|id| *id != 0 && *id == registered) =>
+            {
+                menu::notify_icon(hwnd, true);
+                LRESULT(0)
+            }
+            menu::TRAY_EVENT if lp.0 as u32 == WM_RBUTTONUP || lp.0 as u32 == WM_LBUTTONUP => {
+                menu::tray_menu(hwnd);
+                ACTIVE.with(|active| active.borrow_mut().update_theme(hwnd));
+                LRESULT(0)
+            }
+            menu::TOOL_MENU => {
+                let selected = ACTIVE.with(|active| active.borrow_mut().take_for_menu(hwnd));
+                if let Some(selected) = selected {
+                    menu::toolbar_menu(hwnd, wp.0, selected);
+                }
                 LRESULT(0)
             }
             REFRESH => {

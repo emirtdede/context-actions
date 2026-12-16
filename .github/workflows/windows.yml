@@ -1,0 +1,49 @@
+name: Windows checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            architecture: x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            architecture: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - run: rustup run stable cargo fmt --all -- --check
+      - run: rustup run stable cargo check --locked --all-targets --target ${{ matrix.target }}
+      - run: rustup run stable cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - run: rustup run stable cargo test --locked --target ${{ matrix.target }}
+      - run: rustup run stable cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package unsigned portable build
+        shell: pwsh
+        run: ./scripts/package-portable.ps1 -Architecture ${{ matrix.architecture }} -Binary "target/${{ matrix.target }}/release/context-actions.exe" -Destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Context-Actions-${{ matrix.architecture }}-unsigned
+          path: dist/
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-deny --locked
+      - run: cargo audit
+      - run: cargo deny check

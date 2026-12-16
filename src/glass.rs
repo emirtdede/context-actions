@@ -2,7 +2,7 @@
 use super::{Action, Surface, icon_paths};
 use std::cell::OnceCell;
 use windows::{
-    Foundation::Size,
+    Foundation::{Size, TimeSpan},
     Graphics::{
         DirectX::{DirectXAlphaMode, DirectXPixelFormat},
         SizeInt32,
@@ -39,6 +39,8 @@ thread_local! {
 
 pub(super) struct Glass {
     target: DesktopWindowTarget,
+    compositor: Compositor,
+    root: ContainerVisual,
     geometry: CompositionRoundedRectangleGeometry,
     surface: CompositionDrawingSurface,
     _graphics: CompositionGraphicsDevice,
@@ -151,6 +153,8 @@ impl Glass {
             set_redirection(hwnd, false);
             Ok(Self {
                 target,
+                compositor,
+                root,
                 geometry,
                 surface,
                 _graphics: graphics,
@@ -159,6 +163,17 @@ impl Glass {
                 dimensions: (1, 1),
             })
         }
+    }
+
+    pub(super) fn animate_open(&self) -> Result<()> {
+        let animation = self.compositor.CreateScalarKeyFrameAnimation()?;
+        animation.InsertKeyFrame(0.0, 0.0)?;
+        animation.InsertKeyFrame(1.0, 1.0)?;
+        animation.SetDuration(TimeSpan {
+            Duration: 1_200_000,
+        })?;
+        self.root
+            .StartAnimation(windows::core::h!("Opacity"), &animation)
     }
 
     pub(super) fn detach(self, hwnd: HWND) {
@@ -190,8 +205,16 @@ impl Glass {
             self.foreground.SetSize(size)?;
             self.geometry.SetSize(size)?;
             self.geometry.SetCornerRadius(Vector2 {
-                X: 14.0 * scale,
-                Y: 14.0 * scale,
+                X: if toolbar.is_wheel() {
+                    width as f32 / 2.0
+                } else {
+                    14.0 * scale
+                },
+                Y: if toolbar.is_wheel() {
+                    height as f32 / 2.0
+                } else {
+                    14.0 * scale
+                },
             })?;
             self.dimensions = (width, height);
         }
@@ -227,14 +250,15 @@ impl Glass {
             dc.Clear(Some(&D2D1_COLOR_F::default()));
             let brush = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
             for (index, action) in toolbar.actions.iter().copied().enumerate() {
-                let left = 8.0 + 76.0 * index as f32;
+                let (left, top) = toolbar.cell(index);
+                let (left, top) = (left as f32, top as f32);
                 let enabled = toolbar.enabled.contains(&action);
                 let confirmed = action == Action::Copy && toolbar.copied_until.is_some();
                 if toolbar.hover == Some(action) && !confirmed && enabled {
                     brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.17));
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(left + 2.0, 5.0, left + 74.0, 59.0),
+                            rect: rect(left + 2.0, top + 5.0, left + 74.0, top + 59.0),
                             radiusX: 9.0,
                             radiusY: 9.0,
                         },
@@ -246,24 +270,33 @@ impl Glass {
                 } else {
                     rgba(0.97, 0.98, 1.0, if enabled { 1.0 } else { 0.56 })
                 });
-                for path in icon_paths(action, confirmed) {
-                    for segment in path.windows(2) {
-                        let point = |(x, y): (i32, i32)| Vector2 {
-                            X: left + 28.0 + x as f32,
-                            Y: 11.0 + y as f32,
-                        };
-                        dc.DrawLine(point(segment[0]), point(segment[1]), &brush, 1.55, None);
+                if toolbar.content != 2 {
+                    for path in icon_paths(action, confirmed) {
+                        for segment in path.windows(2) {
+                            let point = |(x, y): (i32, i32)| Vector2 {
+                                X: left + 28.0 + x as f32,
+                                Y: top + if toolbar.content == 1 { 22.0 } else { 11.0 } + y as f32,
+                            };
+                            dc.DrawLine(point(segment[0]), point(segment[1]), &brush, 1.55, None);
+                        }
                     }
                 }
-                let label: Vec<_> = action.label(tr, confirmed).encode_utf16().collect();
-                dc.DrawText(
-                    &label,
-                    &self.format,
-                    &rect(left, 34.0, left + 76.0, 57.0),
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                if toolbar.content != 1 {
+                    let label: Vec<_> = action.label(tr, confirmed).encode_utf16().collect();
+                    dc.DrawText(
+                        &label,
+                        &self.format,
+                        &rect(
+                            left,
+                            top + if toolbar.content == 2 { 0.0 } else { 34.0 },
+                            left + 76.0,
+                            top + if toolbar.content == 2 { 64.0 } else { 57.0 },
+                        ),
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
         }
         Ok(())
